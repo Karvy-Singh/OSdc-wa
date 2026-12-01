@@ -339,8 +339,11 @@ async function connectWhatsApp() {
     "auth_info_baileys"
   );
 
+  const { version } = await baileys.fetchLatestWaWebVersion();
+
   whatsapp = baileys.default({
     auth: state,
+    version,
     getMessage: async ({ remoteJid, id }) => {
       if (!remoteJid || !id) return undefined;
       return messageMap.getWhatsAppMessageById(remoteJid, id)?.message;
