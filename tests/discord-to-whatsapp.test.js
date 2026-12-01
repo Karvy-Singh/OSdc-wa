@@ -158,6 +158,90 @@ test("forwards Discord edits to the mapped WhatsApp message", async () => {
   }]);
 });
 
+const lateGifLink = "https://media.discordapp.net/attachments/1/2/hush.gif";
+const lateGifEmbed = {
+  url: lateGifLink,
+  data: { type: "image", thumbnail: { content_type: "image/gif" } },
+  thumbnail: { url: lateGifLink },
+};
+
+test("sends a GIF preview Discord adds after the message as a WhatsApp GIF", async () => {
+  const mapped = {
+    key: { remoteJid: "chat-a", id: "wa-text" },
+    message: { extendedTextMessage: { text: `_*Alice*_\n${lateGifLink}` } },
+  };
+  const { calls, handler } = createHarness({
+    convertGif,
+    messageMap: { getWhatsAppMessage: () => mapped, link: () => {} },
+  });
+  const posted = discordMessage({ content: lateGifLink, cleanContent: lateGifLink, embeds: [] });
+
+  await withGifFetch(() =>
+    handler.handleUpdate(posted, { ...posted, embeds: [lateGifEmbed] })
+  );
+  await handler.handleUpdate(
+    { ...posted, embeds: [lateGifEmbed] },
+    { ...posted, embeds: [lateGifEmbed] }
+  );
+
+  assert.deepEqual(calls.map(({ payload }) => payload), [
+    { text: "_*Alice*_", edit: mapped.key },
+    convertedGif,
+  ]);
+});
+
+test("waits for the text to reach WhatsApp before applying an early GIF preview", async () => {
+  const { createMessageMap } = require("../src/helpers/message-map");
+  let releaseText;
+  const textSent = new Promise((resolve) => {
+    releaseText = resolve;
+  });
+  const { calls, handler, whatsapp } = createHarness({
+    convertGif,
+    messageMap: createMessageMap(),
+  });
+  const send = whatsapp.sendMessage;
+  whatsapp.sendMessage = async (...args) => {
+    if (calls.length === 0) await textSent;
+    return send(...args);
+  };
+  const posted = discordMessage({ content: lateGifLink, cleanContent: lateGifLink, embeds: [] });
+
+  await withGifFetch(async () => {
+    const created = handler(posted);
+    const updated = handler.handleUpdate(posted, { ...posted, embeds: [lateGifEmbed] });
+    releaseText();
+    await Promise.all([created, updated]);
+  });
+
+  assert.deepEqual(calls.map(({ payload }) => payload), [
+    { text: `_*Alice*_\n${lateGifLink}` },
+    { text: "_*Alice*_", edit: { remoteJid: "chat-a", id: "sent-1" } },
+    convertedGif,
+  ]);
+});
+
+test("deletes a link-only WhatsApp message once its GIF preview arrives", async () => {
+  const mapped = {
+    key: { remoteJid: "chat-a", id: "wa-text" },
+    message: { extendedTextMessage: { text: lateGifLink } },
+  };
+  const { calls, handler } = createHarness({
+    convertGif,
+    messageMap: { getWhatsAppMessage: () => mapped, link: () => {} },
+  });
+  const posted = discordMessage({ content: lateGifLink, cleanContent: lateGifLink, embeds: [] });
+
+  await withGifFetch(() =>
+    handler.handleUpdate(posted, { ...posted, embeds: [lateGifEmbed] })
+  );
+
+  assert.deepEqual(calls.map(({ payload }) => payload), [
+    { delete: mapped.key },
+    convertedGif,
+  ]);
+});
+
 test("uses the Discord user display name for mentions on WhatsApp", async () => {
   const { calls, handler } = createHarness();
   const mentionedUser = { id: "123456789012345678", displayName: "Global Name" };
@@ -324,13 +408,36 @@ test("forwards Discord message snapshots as new WhatsApp messages", async () => 
   ]);
 });
 
-test("forwards Discord embed media in addition to its link", async () => {
-  const { calls, handler } = createHarness();
-  await handler(discordMessage({
-    content: "https://tenor.example/animation",
-    cleanContent: "https://tenor.example/animation",
+async function withGifFetch(run) {
+  const originalFetch = global.fetch;
+  const requestedURLs = [];
+  global.fetch = async (url) => {
+    requestedURLs.push(url);
+    return new Response(Buffer.from("GIF89a"));
+  };
+  try {
+    await run();
+  } finally {
+    global.fetch = originalFetch;
+  }
+  return requestedURLs;
+}
+
+const convertGif = async (gif) => Buffer.concat([Buffer.from("mp4:"), gif]);
+const convertedGif = {
+  video: Buffer.from("mp4:GIF89a"),
+  mimetype: "video/mp4",
+  gifPlayback: true,
+};
+
+test("renders Discord GIF embeds as WhatsApp GIFs and hides the GIF link", async () => {
+  const { calls, handler } = createHarness({ convertGif });
+  const requestedURLs = await withGifFetch(() => handler(discordMessage({
+    content: "look https://tenor.example/animation https://gifs.example/fallback",
+    cleanContent: "look https://tenor.example/animation https://gifs.example/fallback",
     embeds: [
       {
+        url: "https://tenor.example/animation",
         data: { type: "gifv", video: { content_type: "video/mp4" } },
         video: {
           url: "https://media.example/animation.mp4",
@@ -345,6 +452,7 @@ test("forwards Discord embed media in addition to its link", async () => {
         },
       },
       {
+        url: "https://gifs.example/fallback",
         data: { image: { content_type: "image/gif" } },
         image: {
           url: "https://media.example/fallback.gif",
@@ -352,10 +460,11 @@ test("forwards Discord embed media in addition to its link", async () => {
         },
       },
     ],
-  }));
+  })));
 
+  assert.deepEqual(requestedURLs, ["https://proxy.example/fallback.gif"]);
   assert.deepEqual(calls.map(({ payload }) => payload), [
-    { text: "_*Alice*_\nhttps://tenor.example/animation" },
+    { text: "_*Alice*_\nlook" },
     {
       video: { url: "https://proxy.example/animation.mp4" },
       mimetype: "video/mp4",
@@ -365,11 +474,33 @@ test("forwards Discord embed media in addition to its link", async () => {
       image: { url: "https://proxy.example/image.png" },
       mimetype: "image/png",
     },
-    {
-      document: { url: "https://proxy.example/fallback.gif" },
-      mimetype: "image/gif",
-      fileName: "discord-embed.gif",
+    convertedGif,
+  ]);
+});
+
+test("sends a GIF as a file when it cannot be converted", async () => {
+  const { calls, handler } = createHarness({
+    convertGif: async () => {
+      throw new Error("ffmpeg missing");
     },
+  });
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    await withGifFetch(() => handler(discordMessage({
+      content: "",
+      cleanContent: "",
+      attachments: new Map([
+        ["gif", { url: "https://example.test/a.gif", contentType: "image/gif", name: "a.gif" }],
+      ]),
+    })));
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.deepEqual(calls.map(({ payload }) => payload), [
+    { text: "_*Alice*_" },
+    { document: { url: "https://example.test/a.gif" }, mimetype: "image/gif", fileName: "a.gif" },
   ]);
 });
 
@@ -391,7 +522,7 @@ test("forwards embed-only Discord images", async () => {
 });
 
 test("routes Discord attachments to the matching WhatsApp media payload", async () => {
-  const { calls, handler } = createHarness();
+  const { calls, handler } = createHarness({ convertGif });
   const attachments = new Map([
     ["image", { url: "https://example.test/a.png", contentType: "image/png", name: "a.png" }],
     ["gif", { url: "https://example.test/a.gif", contentType: "image/gif", name: "a.gif" }],
@@ -400,12 +531,14 @@ test("routes Discord attachments to the matching WhatsApp media payload", async 
     ["file", { url: "https://example.test/a.pdf", contentType: "application/pdf", name: "a.pdf" }],
   ]);
 
-  await handler(discordMessage({ content: "", cleanContent: "", attachments }));
+  await withGifFetch(() =>
+    handler(discordMessage({ content: "", cleanContent: "", attachments }))
+  );
 
   assert.deepEqual(calls.map(({ payload }) => payload), [
     { text: "_*Alice*_" },
     { image: { url: "https://example.test/a.png" }, mimetype: "image/png" },
-    { document: { url: "https://example.test/a.gif" }, mimetype: "image/gif", fileName: "a.gif" },
+    convertedGif,
     { video: { url: "https://example.test/a.mp4" }, mimetype: "video/mp4" },
     { audio: { url: "https://example.test/a.ogg" }, mimetype: "audio/ogg", ptt: false },
     { document: { url: "https://example.test/a.pdf" }, mimetype: "application/pdf", fileName: "a.pdf" },

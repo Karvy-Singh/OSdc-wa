@@ -50,6 +50,7 @@ Few Snippets of how it looks:
 ## Requirements
 
 - Node.js 22 or newer
+- ffmpeg with libx264 (`sudo apt install ffmpeg`) so Discord GIFs play as GIFs on WhatsApp; without it they arrive as files
 - A Discord server where you can add a bot and create webhooks
 - A WhatsApp account that can join the group being bridged
 - A machine that can remain running and connected to the internet
@@ -153,6 +154,19 @@ allows that account one reaction per message. The latest reaction forwarded
 from Discord therefore replaces the previous one.
 
 ## Running continuously
+
+When running under the included systemd unit, you can add or remove bridge
+groups without restarting the WhatsApp or Discord connections. Edit `BRIDGE_MAP`
+and any matching webhook entry in `.env`, then reload the service:
+
+```bash
+sudo systemctl reload osdc-wa
+sudo journalctl -u osdc-wa -n 20 --no-pager
+```
+
+The reload keeps the current configuration if the JSON is invalid. A mapped
+channel with no webhook configured only stops forwarding WhatsApp messages to
+that channel.
 
 For a server, use a process manager so the bridge restarts after a crash or
 reboot. One option is [PM2](https://pm2.keymetrics.io/):

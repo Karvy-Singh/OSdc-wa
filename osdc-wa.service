@@ -1,0 +1,24 @@
+[Unit]
+Description=OSdc WhatsApp-Discord bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=osdc-wa-control
+WorkingDirectory=/home/ubuntu/osdc-wa
+EnvironmentFile=/home/ubuntu/osdc-wa/.env
+Environment=CONTROL_SOCKET_PATH=/run/osdc-wa/control.sock
+ExecStart=/home/ubuntu/node22/bin/node /home/ubuntu/osdc-wa/src/index.js
+ExecReload=/bin/kill -HUP $MAINPID
+RuntimeDirectory=osdc-wa
+RuntimeDirectoryMode=0770
+UMask=0077
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
