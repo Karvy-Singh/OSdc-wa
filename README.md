@@ -50,6 +50,7 @@ Few Snippets of how it looks:
 ## Requirements
 
 - Node.js 22 or newer
+- ffmpeg with libx264 (`sudo apt install ffmpeg`) so Discord GIFs play as GIFs on WhatsApp; without it they arrive as files
 - A Discord server where you can add a bot and create webhooks
 - A WhatsApp account that can join the group being bridged
 - A machine that can remain running and connected to the internet
