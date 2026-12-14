@@ -193,6 +193,11 @@ npm test
 The tests cover message routing, media and sticker conversion, Markdown,
 message mapping, edits, deletions, reactions, and pins.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the repository map, message-flow diagram, local test
+setup, and pull request checklist.
+
 ## Troubleshooting
 
 **The bot starts but Discord messages are not forwarded**
