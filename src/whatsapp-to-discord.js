@@ -1,6 +1,7 @@
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
 const { renderWebpSticker } = require("./helpers/sticker");
+const { getWhatsAppLinkPreview } = require("./helpers/link-preview");
 
 const MEDIA_TYPES = new Set([
   "audioMessage",
@@ -99,7 +100,9 @@ function createWhatsAppMessageHandler({
         ? new Date(messageTimestamp * 1000).toISOString()
         : undefined;
 
+      const preview = content ? getWhatsAppLinkPreview(type, body) : undefined;
       const files = [];
+      if (preview?.file) files.push(preview.file);
       if (hasMedia) {
         let downloadMessage = isLottieSticker
           ? { ...whatsappMessage, message }
@@ -180,7 +183,7 @@ function createWhatsAppMessageHandler({
             description: content,
             footer: { text: "Reply from WhatsApp" },
             timestamp,
-          }],
+          }, ...(preview ? [preview.embed] : [])],
           files,
           reply: quotedDiscordMessageId
             ? {
@@ -188,6 +191,7 @@ function createWhatsAppMessageHandler({
               failIfNotExists: false,
             }
             : undefined,
+          ...(preview && { allowedMentions: { parse: [], repliedUser: false } }),
         });
       } else {
         sentMessage = await webhook.send({
@@ -195,6 +199,7 @@ function createWhatsAppMessageHandler({
           avatarURL,
           content,
           files,
+          ...(preview && { embeds: [preview.embed] }),
           allowedMentions: { parse: [] },
         });
       }

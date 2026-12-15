@@ -140,6 +140,7 @@ test("forwards WhatsApp edits to webhook messages", async () => {
     payload: {
       content: "edited text",
       allowedMentions: { parse: [] },
+      embeds: [],
     },
   }]);
   assert.deepEqual(fetched, []);
@@ -167,8 +168,67 @@ test("forwards raw WhatsApp protocol edit updates", async () => {
     payload: {
       content: "raw edited text",
       allowedMentions: { parse: [] },
+      embeds: [],
     },
   }]);
+});
+
+test("replaces a WhatsApp text preview on edit and clears it when the link is removed", async () => {
+  const { handlers, messageMap, webhookEdits } = createHarness();
+  const original = {
+    ...waMessage(),
+    message: {
+      extendedTextMessage: {
+        text: "https://example.test/original",
+        matchedText: "https://example.test/original",
+        title: "Original",
+      },
+    },
+  };
+  messageMap.link("discord-1", "chat-a", original);
+
+  await handlers.handleWhatsAppMessageUpdates([
+    { key: original.key, update: { message: { protocolMessage: {
+      editedMessage: { extendedTextMessage: {
+        text: "https://example.test/new",
+        matchedText: "https://example.test/new",
+        title: "New",
+      } },
+    } } } },
+    { key: original.key, update: { message: { protocolMessage: {
+      editedMessage: { conversation: "Link removed" },
+    } } } },
+  ]);
+
+  assert.equal(webhookEdits[0].payload.content, "https://example.test/new");
+  assert.deepEqual(webhookEdits[0].payload.embeds, [{
+    title: "New",
+    url: "https://example.test/new",
+  }]);
+  assert.deepEqual(webhookEdits[0].payload.attachments, []);
+  assert.deepEqual(webhookEdits[1].payload, {
+    content: "Link removed",
+    allowedMentions: { parse: [] },
+    embeds: [],
+    attachments: [],
+    files: [],
+  });
+});
+
+test("editing a media caption leaves the original Discord attachments in place", async () => {
+  const { handlers, messageMap, webhookEdits } = createHarness();
+  const original = { ...waMessage(), message: { imageMessage: { caption: "Before" } } };
+  messageMap.link("discord-1", "chat-a", original);
+  await handlers.handleWhatsAppMessageUpdates([{
+    key: original.key,
+    update: { message: { protocolMessage: {
+      editedMessage: { imageMessage: { caption: "After" } },
+    } } },
+  }]);
+
+  assert.equal(webhookEdits[0].payload.content, "After");
+  assert.equal(webhookEdits[0].payload.attachments, undefined);
+  assert.equal(webhookEdits[0].payload.files, undefined);
 });
 
 test("ignores the WhatsApp echo of a Discord edit", async () => {

@@ -1,3 +1,4 @@
+const { getWhatsAppLinkPreview } = require("./link-preview");
 const { whatsappToDiscordMarkdown } = require("./markdown");
 
 const REACTION_SUPPRESSION_MS = 30_000;
@@ -338,12 +339,25 @@ function createMessageActionHandlers({
             messageId: key.id,
           });
         } else {
+          const original = messageMap.getWhatsAppMessageById(key.remoteJid, key.id);
+          const originalContent = baileys.normalizeMessageContent(original?.message);
+          const originalType = baileys.getContentType(originalContent);
+          const canReplaceThumbnail = originalType === "extendedTextMessage" ||
+            originalType === "conversation";
+          const preview = getWhatsAppLinkPreview(
+            type, body, canReplaceThumbnail && type === "extendedTextMessage"
+          );
+          const previewEmbeds = preview ? [preview.embed] : [];
+          // Text messages can only have the preview attachment added by the bridge.
+          const files = preview?.file ? [preview.file] : [];
           try {
             const webhook = webhooks.get(whatsappToDiscord.get(key.remoteJid));
             if (!webhook) throw new Error("No webhook configured for channel");
             await webhook.editMessage(discordMessageId, {
               content,
               allowedMentions: { parse: [] },
+              embeds: previewEmbeds,
+              ...(canReplaceThumbnail && { attachments: [], files }),
             });
           } catch (webhookError) {
             try {
@@ -361,7 +375,8 @@ function createMessageActionHandlers({
                   description: content,
                   footer: { text: "Reply from WhatsApp" },
                   timestamp: discordMessage.embeds[0]?.timestamp,
-                }],
+                }, ...previewEmbeds],
+                ...(canReplaceThumbnail && { attachments: [], files }),
               });
             } catch (error) {
               console.error("WhatsApp -> Discord edit failed:", error);

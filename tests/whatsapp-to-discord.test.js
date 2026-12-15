@@ -346,3 +346,113 @@ test("uses the thumbnail when a WhatsApp Lottie sticker cannot render", async ()
     name: "whatsapp-wa-1.png",
   }]);
 });
+
+test("forwards a link-only WhatsApp message with its inline JPEG preview", async () => {
+  const { downloads, handler, links, webhookCalls } = createHarness();
+  const thumbnail = await sharp({
+    create: { width: 1, height: 1, channels: 3, background: "white" },
+  }).jpeg().toBuffer();
+  const incoming = whatsappMessage({
+    extendedTextMessage: {
+      text: "https://example.test/",
+      matchedText: "https://example.test/",
+      title: "An article",
+      description: "Article summary",
+      jpegThumbnail: new Uint8Array(thumbnail),
+    },
+  });
+
+  await handler(incoming);
+
+  assert.deepEqual(webhookCalls, [{
+    username: "Alice",
+    avatarURL: "https://example.test/avatar.png",
+    content: "https://example.test/",
+    embeds: [{
+      url: "https://example.test/",
+      title: "An article",
+      description: "Article summary",
+      thumbnail: { url: "attachment://whatsapp-link-preview.jpg" },
+    }],
+    files: [{
+      attachment: thumbnail,
+      contentType: "image/jpeg",
+      name: "whatsapp-link-preview.jpg",
+    }],
+    allowedMentions: { parse: [] },
+  }]);
+  assert.deepEqual(downloads, []);
+  assert.deepEqual(links, [["webhook-1", "chat-a", incoming]]);
+});
+
+test("keeps a media caption and attachment alongside an external-ad preview", async () => {
+  const { downloads, handler, webhookCalls } = createHarness();
+  const incoming = whatsappMessage({
+    imageMessage: {
+      caption: "Here is the *announcement*",
+      mimetype: "image/jpeg",
+      contextInfo: { externalAdReply: {
+        title: "Announcement",
+        body: "Read the details",
+        sourceUrl: "https://example.test/announcement",
+        thumbnailUrl: "https://example.test/unused.jpg",
+      } },
+    },
+  });
+  await handler(incoming);
+
+  assert.equal(webhookCalls[0].content, "Here is the **announcement**");
+  assert.deepEqual(webhookCalls[0].embeds, [{
+    url: "https://example.test/announcement",
+    title: "Announcement",
+    description: "Read the details",
+  }]);
+  assert.equal(webhookCalls[0].files.length, 1);
+  assert.deepEqual(downloads, [[incoming, "buffer", {}]]);
+});
+
+test("preserves quoted replies and sends their link preview as a second embed", async () => {
+  const { channelCalls, handler, links, webhookCalls } = createHarness();
+  const incoming = whatsappMessage({
+    extendedTextMessage: {
+      text: "See https://example.test/ @everyone",
+      matchedText: "https://example.test/",
+      title: "Example",
+      contextInfo: { stanzaId: "quoted-wa" },
+    },
+  });
+  await handler(incoming);
+
+  assert.equal(webhookCalls.length, 0);
+  assert.equal(channelCalls.length, 1);
+  assert.equal(channelCalls[0].embeds.length, 2);
+  assert.equal(channelCalls[0].embeds[0].description, "See https://example.test/ @everyone");
+  assert.deepEqual(channelCalls[0].embeds[1], {
+    url: "https://example.test/",
+    title: "Example",
+  });
+  assert.deepEqual(channelCalls[0].reply, {
+    messageReference: "quoted-discord",
+    failIfNotExists: false,
+  });
+  assert.deepEqual(channelCalls[0].allowedMentions, { parse: [], repliedUser: false });
+  assert.deepEqual(links, [["channel-1", "chat-a", incoming]]);
+});
+
+test("falls back to the existing message for missing or malformed previews", async () => {
+  const { handler, webhookCalls } = createHarness();
+  for (const body of [
+    { text: "Read https://example.test/" },
+    { text: "Read https://example.test/", title: "Link", matchedText: "javascript:alert(1)" },
+    { text: "Read https://example.test/", title: " ", matchedText: "https://example.test/" },
+  ]) {
+    await handler(whatsappMessage({ extendedTextMessage: body }));
+  }
+
+  assert.equal(webhookCalls.length, 3);
+  for (const call of webhookCalls) {
+    assert.equal(call.content, "Read https://example.test/");
+    assert.equal(call.embeds, undefined);
+    assert.deepEqual(call.files, []);
+  }
+});
