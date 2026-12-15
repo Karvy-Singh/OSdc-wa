@@ -22,6 +22,8 @@ as the name and about of the repo suggests, but it **works on any discord server
 - Images, video, audio, and document attachments in both directions
 - WhatsApp video notes to Discord, plus Discord embeds and forwarded-message
   snapshots to WhatsApp
+- WhatsApp link previews and external-ad previews forwarded to Discord with
+  the original text or caption
 - Replies in both directions while preserving the original message reference
 - Text edits, message deletions, and WhatsApp revocations in both directions
 - Unicode reaction additions and removals in both directions
@@ -152,6 +154,10 @@ Discord custom emoji reactions cannot be represented by WhatsApp. In addition,
 all Discord users act through the one connected WhatsApp account, and WhatsApp
 allows that account one reaction per message. The latest reaction forwarded
 from Discord therefore replaces the previous one.
+
+Link previews use WhatsApp's supplied text and link metadata. A small embedded
+JPEG can be attached to a text preview. The bridge does not fetch preview
+pages or remote thumbnails.
 
 ## Running continuously
 
