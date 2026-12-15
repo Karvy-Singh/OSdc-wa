@@ -101,6 +101,79 @@ test("forwards converted text through the webhook with sender identity and safe 
   assert.deepEqual(invalidatedChats, ["chat-a"]);
 });
 
+test("forwards a named location through the mapped webhook and links the messages", async () => {
+  const { handler, downloads, invalidatedChats, links, webhookCalls } = createHarness();
+  const incoming = whatsappMessage({
+    locationMessage: {
+      degreesLatitude: 30.125,
+      degreesLongitude: -31.25,
+      name: "Central Library",
+      address: "12 Main Street",
+      url: "https://example.test",
+    },
+  });
+
+  await handler(incoming);
+
+  assert.deepEqual(webhookCalls, [{
+    username: "Alice",
+    avatarURL: "https://example.test/avatar.png",
+    embeds: [{
+      title: "WhatsApp location",
+      url: "https://www.google.com/maps/search/?api=1&query=30.125%2C-31.25",
+      description: "Latitude: 30.125\nLongitude: -31.25",
+      fields: [
+        { name: "Place", value: "```text\nCentral Library\n```" },
+        { name: "Address", value: "```text\n12 Main Street\n```" },
+      ],
+    }],
+    files: [],
+    allowedMentions: { parse: [] },
+  }]);
+  assert.deepEqual(links, [["webhook-1", "chat-a", incoming]]);
+  assert.deepEqual(invalidatedChats, ["chat-a"]);
+  assert.deepEqual(downloads, []);
+});
+
+test("preserves a mapped reply when forwarding a location without text", async () => {
+  const { channelCalls, handler, links, webhookCalls } = createHarness();
+  const incoming = whatsappMessage({
+    locationMessage: {
+      degreesLatitude: 0,
+      degreesLongitude: 35,
+      contextInfo: { stanzaId: "quoted-wa" },
+    },
+  });
+
+  await handler(incoming);
+
+  assert.equal(webhookCalls.length, 0);
+  assert.equal(channelCalls.length, 1);
+  assert.equal(channelCalls[0].embeds[0].title, "WhatsApp location");
+  assert.equal(channelCalls[0].embeds[0].author.name, "Alice");
+  assert.deepEqual(channelCalls[0].reply, {
+    messageReference: "quoted-discord",
+    failIfNotExists: false,
+  });
+  assert.deepEqual(channelCalls[0].allowedMentions, { parse: [], repliedUser: false });
+  assert.deepEqual(links, [["channel-1", "chat-a", incoming]]);
+});
+
+test("keeps only the existing caption forwarding for live locations", async () => {
+  const { handler, links, webhookCalls } = createHarness();
+  const coordinates = { degreesLatitude: 15, degreesLongitude: 30 };
+  await handler(whatsappMessage({ locationMessage: { ...coordinates, isLive: true } }));
+  await handler(whatsappMessage({ liveLocationMessage: coordinates }));
+  await handler(whatsappMessage({
+    liveLocationMessage: { ...coordinates, caption: "I am *nearby*" },
+  }));
+
+  assert.equal(webhookCalls.length, 1);
+  assert.equal(links.length, 1);
+  assert.equal(webhookCalls[0].content, "I am **nearby**");
+  assert.equal(webhookCalls[0].embeds, undefined);
+});
+
 test("routes each WhatsApp chat through its channel webhook", async () => {
   const calls = [];
   const handler = createWhatsAppMessageHandler({

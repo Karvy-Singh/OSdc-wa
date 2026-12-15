@@ -1,3 +1,4 @@
+const { formatWhatsAppLocation } = require("./helpers/location");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
 const { renderWebpSticker } = require("./helpers/sticker");
@@ -59,6 +60,10 @@ function createWhatsAppMessageHandler({
     if (!type) return;
 
     const body = message[type];
+    const isLocation = type === "locationMessage";
+    const locationEmbed = isLocation ? formatWhatsAppLocation(body) : undefined;
+    if (isLocation && !locationEmbed) return;
+
     let content =
       message.conversation ||
       body?.text ||
@@ -75,7 +80,7 @@ function createWhatsAppMessageHandler({
     }
     content = whatsappToDiscordMarkdown(content);
     const hasMedia = MEDIA_TYPES.has(type);
-    if (!content && !hasMedia) return;
+    if (!content && !hasMedia && !locationEmbed) return;
 
     invalidateDiscordSenderContext(chatId);
 
@@ -177,11 +182,12 @@ function createWhatsAppMessageHandler({
               name: senderName,
               icon_url: avatarURL,
             },
-            description: content,
+            ...(locationEmbed || { description: content }),
             footer: { text: "Reply from WhatsApp" },
             timestamp,
           }],
           files,
+          ...(locationEmbed && { allowedMentions: { parse: [], repliedUser: false } }),
           reply: quotedDiscordMessageId
             ? {
               messageReference: quotedDiscordMessageId,
@@ -193,7 +199,7 @@ function createWhatsAppMessageHandler({
         sentMessage = await webhook.send({
           username: senderName.slice(0, 80),
           avatarURL,
-          content,
+          ...(locationEmbed ? { embeds: [locationEmbed] } : { content }),
           files,
           allowedMentions: { parse: [] },
         });

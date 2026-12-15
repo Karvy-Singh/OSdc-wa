@@ -27,6 +27,8 @@ as the name and about of the repo suggests, but it **works on any discord server
 - Unicode reaction additions and removals in both directions
 - Pin and unpin changes in both directions
 - WhatsApp mentions displayed with known contact names when available
+- WhatsApp location pins forwarded to Discord with coordinates, a map link,
+  and any supplied place name or address
 - Static, animated, and Lottie WhatsApp stickers converted to PNG or GIF for
   Discord when possible
 - Discord custom emoji and non-Lottie stickers converted to WhatsApp stickers
@@ -147,6 +149,10 @@ The bridge keeps message links in memory, up to the latest 10,000 Discord
 messages. Restarting the process clears those links, so replies and actions on
 older messages cannot be mirrored after a restart. New messages continue to
 work normally.
+
+The bridge skips location pins with missing or invalid coordinates. It does not
+relay live coordinates or updates to Discord. A live-location caption is
+forwarded as ordinary text when present.
 
 Discord custom emoji reactions cannot be represented by WhatsApp. In addition,
 all Discord users act through the one connected WhatsApp account, and WhatsApp
