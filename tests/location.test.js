@@ -11,6 +11,16 @@ test("formats numeric coordinates including zero and the geographic bounds", () 
   assert.ok(formatWhatsAppLocation({ degreesLatitude: 90, degreesLongitude: -180 }));
 });
 
+test("preserves small coordinates as decimals in the embed and map query", () => {
+  const embed = formatWhatsAppLocation({
+    degreesLatitude: 1e-7,
+    degreesLongitude: -2.5e-8,
+  });
+
+  assert.equal(embed.description, "Latitude: 0.0000001\nLongitude: -0.000000025");
+  assert.equal(new URL(embed.url).searchParams.get("query"), "0.0000001,-0.000000025");
+});
+
 test("rejects incomplete, invalid, and live location pins", () => {
   assert.equal(formatWhatsAppLocation(null), undefined);
   const valid = { degreesLatitude: 20, degreesLongitude: 30 };

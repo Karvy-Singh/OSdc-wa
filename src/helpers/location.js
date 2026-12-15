@@ -1,6 +1,11 @@
 const FIELD_VALUE_LIMIT = 1024;
 const FENCE_START = "```text\n";
 const FENCE_END = "\n```";
+const formatCoordinate = new Intl.NumberFormat("en-US", {
+  useGrouping: false,
+  maximumSignificantDigits: 17,
+  signDisplay: "negative",
+}).format;
 
 function formatPlaceField(name, text) {
   if (typeof text !== "string" || !text.trim()) return [];
@@ -23,15 +28,16 @@ function formatWhatsAppLocation(location) {
     return undefined;
   }
 
-  const coordinates = `${latitude},${longitude}`;
+  const latitudeText = formatCoordinate(latitude);
+  const longitudeText = formatCoordinate(longitude);
   const mapUrl = new URL("https://www.google.com/maps/search/");
   mapUrl.searchParams.set("api", "1");
-  mapUrl.searchParams.set("query", coordinates);
+  mapUrl.searchParams.set("query", `${latitudeText},${longitudeText}`);
 
   return {
     title: "WhatsApp location",
     url: mapUrl.toString(),
-    description: `Latitude: ${latitude}\nLongitude: ${longitude}`,
+    description: `Latitude: ${latitudeText}\nLongitude: ${longitudeText}`,
     fields: [
       ...formatPlaceField("Place", location.name),
       ...formatPlaceField("Address", location.address),
