@@ -346,3 +346,59 @@ test("uses the thumbnail when a WhatsApp Lottie sticker cannot render", async ()
     name: "whatsapp-wa-1.png",
   }]);
 });
+
+test("forwards a single contact with phone and email", async () => {
+  const { handler, webhookCalls, links } = createHarness();
+  const incoming = whatsappMessage({
+    contactMessage: {
+      displayName: "Ali Khan",
+      vcard: "BEGIN:VCARD\nVERSION:3.0\nFN:Ali Khan\nTEL:+9253454353545\nEMAIL:ali@example.com\nEND:VCARD",
+    },
+  });
+
+  await handler(incoming);
+
+  assert.equal(webhookCalls.length, 1);
+  assert.equal(webhookCalls[0].content,
+    "Contact: Ali Khan\nPhone: +9253454353545\nEmail: ali@example.com");
+  assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming]);
+});
+
+test("forwards all contacts in an array", async () => {
+  const { handler, webhookCalls } = createHarness();
+  await handler(whatsappMessage({
+    contactsArrayMessage: {
+      contacts: [
+        { displayName: "Ali", vcard: "BEGIN:VCARD\nFN:Ali\nTEL:123\nEND:VCARD" },
+        { displayName: "Sara", vcard: "BEGIN:VCARD\nFN:Sara\nEMAIL:sara@example.com\nEND:VCARD" },
+      ],
+    },
+  }));
+
+  assert.equal(webhookCalls.length, 1);
+  assert.equal(webhookCalls[0].content,
+    "Contact: Ali\nPhone: 123\n\nContact: Sara\nEmail: sara@example.com");
+});
+
+test("forwards partial contact cards using available details", async () => {
+  const { handler, webhookCalls } = createHarness();
+  await handler(whatsappMessage({
+    contactMessage: { displayName: "Sara", vcard: "incomplete" },
+  }));
+  assert.equal(webhookCalls.length, 1);
+  assert.equal(webhookCalls[0].content, "Contact: Sara");
+});
+
+test("forwards a quoted contact as a reply", async () => {
+  const { handler, channelCalls } = createHarness();
+  await handler(whatsappMessage({
+    contactMessage: {
+      displayName: "Ali",
+      vcard: "BEGIN:VCARD\nFN:Ali\nTEL:123\nEND:VCARD",
+      contextInfo: { stanzaId: "quoted-wa" },
+    },
+  }));
+  assert.equal(channelCalls.length, 1);
+  assert.equal(channelCalls[0].embeds[0].description, "Contact: Ali\nPhone: 123");
+  assert.equal(channelCalls[0].reply.messageReference, "quoted-discord");
+});
