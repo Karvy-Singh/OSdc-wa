@@ -1,6 +1,7 @@
 const { readFile } = require("node:fs/promises");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { Worker } = require("node:worker_threads");
 const { unzipSync } = require("node:zlib");
 const { unzipSync: unzipArchiveSync } = require("fflate");
 const sharp = require("sharp");
@@ -33,7 +34,7 @@ async function createRenderer() {
     buffer: module.cwrap("lottie_buffer", "number", ["number"]),
     render: module.cwrap("lottie_render", null, ["number", "number"]),
     load: module.cwrap("lottie_load_from_data", "number", ["number"]),
-    heap: module.HEAPU8,
+    get heap() { return module.HEAPU8; },
     malloc: module._malloc,
   };
 }
@@ -55,23 +56,44 @@ function decodeLottie(buffer) {
   return { data: JSON.parse(text), text };
 }
 
-async function renderLottieGif(buffer) {
-  const pending = renderQueue.then(async () => {
-    const { data, text } = decodeLottie(buffer);
+function enqueueRender(render) {
+  const pending = renderQueue.then(render);
+  renderQueue = pending.catch(() => {});
+  return pending;
+}
+
+// Resample the original pixels on each retry without running rlottie again.
+function frameImage({ frames, width, height, frameCount }, count = frameCount) {
+  let pixels = frames;
+  if (count < frameCount) {
+    const stride = width * height * 4;
+    pixels = Buffer.concat(Array.from({ length: count }, (_, i) => {
+      const start = Math.floor(i * frameCount / count) * stride;
+      return frames.subarray(start, start + stride);
+    }));
+  }
+  return sharp(pixels, {
+    raw: { width, height: height * count, channels: 4, pageHeight: count > 1 ? height : undefined },
+    animated: count > 1,
+  });
+}
+
+async function renderLottieFrames({ data, text }) {
+  const renderer = await createRenderer();
+  const renderHandle = renderer.init();
+  try {
     const sourceFps = Math.max(Number(data.fr) || MAX_FPS, 1);
     const duration = Math.max(
       ((Number(data.op) || 1) - (Number(data.ip) || 0)) / sourceFps,
       1 / sourceFps
     );
     const fps = Math.min(sourceFps, MAX_FPS);
-    const renderer = await createRenderer();
-    const renderHandle = renderer.init();
     const json = Buffer.from(`${text}\0`);
     const jsonPointer = renderer.malloc(json.length);
     renderer.heap.set(json, jsonPointer);
 
     const sourceFrames = renderer.load(renderHandle, jsonPointer);
-    if (!sourceFrames) throw new Error("Lottie animation has no frames");
+    if (sourceFrames <= 0) throw new Error("Lottie animation has no frames");
 
     const scale = Math.min(
       MAX_SIZE / Math.max(Number(data.w) || MAX_SIZE, 1),
@@ -85,45 +107,55 @@ async function renderLottieGif(buffer) {
       sourceFrames,
       MAX_FRAMES
     );
-    const delay = Math.max(20, Math.round((duration * 1000) / frameCount));
-    const frames = Buffer.alloc(width * height * 4 * frameCount);
+    const frameBytes = width * height * 4;
+    const frames = Buffer.alloc(frameBytes * frameCount);
 
     renderer.resize(renderHandle, width, height);
     for (let frame = 0; frame < frameCount; frame += 1) {
-      const sourceFrame = Math.min(
-        sourceFrames - 1,
-        Math.floor((frame * sourceFrames) / frameCount)
-      );
-      renderer.render(renderHandle, sourceFrame);
+      renderer.render(renderHandle, Math.floor(frame * sourceFrames / frameCount));
       const start = renderer.buffer(renderHandle);
-      frames.set(
-        renderer.heap.subarray(start, start + width * height * 4),
-        frame * width * height * 4
-      );
+      frames.set(renderer.heap.subarray(start, start + frameBytes), frame * frameBytes);
     }
+    return { frames, width, height, frameCount, durationMs: duration * 1000 };
+  } finally {
     renderer.destroy(renderHandle);
-
-    return sharp(frames, {
-      raw: {
-        width,
-        height: height * frameCount,
-        channels: 4,
-        pageHeight: height,
-      },
-      animated: true,
-    })
-      .gif({
-        delay,
-        loop: 0,
-        effort: 3,
-        colours: 128,
-        keepDuplicateFrames: true,
-      })
-      .toBuffer();
-  });
-
-  renderQueue = pending.catch(() => {});
-  return pending;
+  }
 }
 
-module.exports = { renderLottieGif };
+function renderLottieGif(buffer) {
+  return enqueueRender(async () => {
+    const animation = await renderLottieFrames(decodeLottie(buffer));
+    return frameImage(animation).gif({
+      delay: Math.max(20, Math.round(animation.durationMs / animation.frameCount)),
+      loop: 0,
+      effort: 3,
+      colours: 128,
+      keepDuplicateFrames: true,
+    }).toBuffer();
+  });
+}
+
+function renderLottieWebp(buffer) {
+  // A timer on the main thread alone cannot interrupt synchronous WASM.
+  return enqueueRender(async () => {
+    const worker = new Worker(require.resolve("./lottie-sticker-worker"), {
+      workerData: buffer,
+    });
+    let timer;
+    try {
+      const result = await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Lottie render timed out")), 10_000);
+        worker.once("message", resolve);
+        worker.once("error", reject);
+        worker.once("exit", (code) => reject(new Error(`Lottie worker exited (${code})`)));
+      });
+      if (result.error) throw result.error;
+      return { sticker: Buffer.from(result.sticker), isAnimated: result.isAnimated };
+    } finally {
+      clearTimeout(timer);
+      await worker.terminate();
+    }
+  });
+}
+
+module.exports = { renderLottieGif, renderLottieWebp, renderLottieFrames, frameImage };

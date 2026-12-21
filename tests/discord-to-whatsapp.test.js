@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { StickerFormatType } = require("discord.js");
 const sharp = require("sharp");
 
 const { createDiscordMessageHandler } = require("../src/discord-to-whatsapp");
@@ -584,19 +585,148 @@ test("converts custom Discord emoji to a WhatsApp WebP sticker", async () => {
   assert.ok(data[3] > 250);
 });
 
-test("skips unsupported Discord Lottie stickers", async () => {
-  const { calls, handler } = createHarness();
-  const originalWarn = console.warn;
-  console.warn = () => {};
-  try {
-    await handler(discordMessage({
-      content: "",
-      cleanContent: "",
-      stickers: new Map([["sticker", { format: 3, name: "animated", url: "unused" }]]),
-    }));
-  } finally {
-    console.warn = originalWarn;
-  }
+function lottieSticker(id) {
+  return [id, {
+    format: StickerFormatType.Lottie,
+    name: id,
+    url: `https://cdn.discordapp.com/stickers/${id}.json`,
+  }];
+}
 
-  assert.deepEqual(calls.map(({ payload }) => payload), [{ text: "_*Alice*_" }]);
+function lottieJSON({ w = 32, h = 32, op = 4, fr = 60, opacity = 100 } = {}) {
+  // A red rectangle moves across a transparent canvas.
+  const start = [0, h / 4, 0];
+  const end = [w, h / 4, 0];
+  return JSON.stringify({
+    v: "5.5.7", fr, ip: 0, op, w, h,
+    layers: [{
+      ty: 1, ind: 1, ip: 0, op, st: 0, sw: w / 2, sh: h / 2, sc: "#ff0000",
+      ks: {
+        p: { a: 1, k: [
+          { t: 0, s: start, e: end, i: { x: [1], y: [1] }, o: { x: [0], y: [0] } },
+          { t: op, s: end },
+        ] },
+        a: { a: 0, k: [0, 0, 0] },
+        s: { a: 0, k: [100, 100, 100] },
+        r: { a: 0, k: 0 },
+        o: { a: 0, k: opacity },
+      },
+    }],
+  });
+}
+
+async function forwardLottie(t, json) {
+  const { calls, handler } = createHarness();
+  const download = t.mock.method(global, "fetch", async () => new Response(json));
+  await handler(discordMessage({
+    content: "", cleanContent: "", stickers: new Map([lottieSticker("123")]),
+  }));
+
+  assert.equal(download.mock.callCount(), 1);
+  const [url, options] = download.mock.calls[0].arguments;
+  assert.equal(url, "https://cdn.discordapp.com/stickers/123.json");
+  assert.ok(options.signal instanceof AbortSignal);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].payload, { text: "_*Alice*_" });
+  const { sticker, isAnimated } = calls[1].payload;
+  assert.ok(Buffer.isBuffer(sticker) && sticker.length <= (isAnimated ? 500 : 100) * 1024);
+  const webp = sharp(sticker, { animated: true });
+  const meta = await webp.metadata();
+  assert.equal(meta.format, "webp");
+  assert.equal(meta.width, 512);
+  assert.equal(meta.pageHeight ?? meta.height, 512);
+  assert.ok(meta.hasAlpha);
+  assert.equal(isAnimated, meta.pages > 1);
+  return { webp, meta };
+}
+
+test("forwards a Lottie sticker as a moving transparent WhatsApp WebP", async (t) => {
+  const { webp, meta } = await forwardLottie(t, lottieJSON());
+  assert.equal(meta.pages, 2);
+  assert.deepEqual(meta.delay, [33, 34]);
+  assert.equal(meta.loop, 0);
+  const pixels = await webp.raw().toBuffer();
+  const offset = (frame, x) => ((frame * 512 + 256) * 512 + x) * 4;
+  assert.ok(pixels[offset(0, 128)] > 240);
+  assert.ok(pixels[offset(0, 128) + 3] > 240);
+  assert.equal(pixels[offset(0, 384) + 3], 0);
+  assert.equal(pixels[offset(1, 128) + 3], 0);
+  assert.ok(pixels[offset(1, 384) + 3] > 240);
+});
+
+test("samples long Lottie stickers within the frame budget", async (t) => {
+  const { meta } = await forwardLottie(t, lottieJSON({ w: 512, h: 512, op: 120, fr: 30 }));
+  assert.equal(meta.pages, 90);
+  assert.equal(meta.delay.reduce((sum, delay) => sum + delay, 0), 4000);
+});
+
+test("fits detailed Lottie motion into the WebP budget without cutting the loop short", async (t) => {
+  const animation = JSON.parse(lottieJSON({ w: 256, h: 256, op: 60, fr: 30 }));
+  // Many independently moving shapes make full-rate WebP exceed 500 KiB.
+  animation.layers = Array.from({ length: 96 }, (_, i) => {
+    const layer = structuredClone(animation.layers[0]);
+    layer.ind = i + 1;
+    layer.sw = layer.sh = 16;
+    layer.sc = ["#fd4646", "#36ca52", "#126cef"][i % 3];
+    const [from, to] = layer.ks.p.k;
+    from.s = [(i * 53) % 240, (i * 79) % 240, 0];
+    from.e = to.s = [(i * 89) % 240, (i * 31) % 240, 0];
+    return layer;
+  });
+  const { meta } = await forwardLottie(t, JSON.stringify(animation));
+  assert.ok(meta.pages > 1 && meta.pages < 60);
+  assert.equal(meta.delay.reduce((sum, delay) => sum + delay, 0), 2000);
+});
+
+test("sends a single Lottie frame as a transparent padded static sticker", async (t) => {
+  const { webp, meta } = await forwardLottie(t, lottieJSON({ op: 1, w: 64, opacity: 50 }));
+  assert.equal(meta.pages ?? 1, 1);
+  const pixels = await webp.raw().toBuffer();
+  assert.equal(pixels[(100 * 512 + 64) * 4 + 3], 0);
+  assert.ok(Math.abs(pixels[(256 * 512 + 64) * 4 + 3] - 128) <= 1);
+});
+
+test("failed Lottie downloads and renders leave the rest of a quoted message intact", async (t) => {
+  const { calls, handler, links, quoted } = createHarness();
+  const errors = t.mock.method(console, "error", () => {});
+  const png = await sharp({
+    create: { width: 8, height: 8, channels: 4, background: "#00ff00" },
+  }).png().toBuffer();
+  const failures = [
+    [new Response(null, { status: 404 }), /404/],
+    [new Response("{}", { headers: { "content-length": "524289" } }), /too large/i],
+    [new Response(" ".repeat(512 * 1024) + lottieJSON()), /too large/i],
+    [new Response("{private-data"), /^Invalid Discord Lottie JSON$/],
+    [new Response(lottieJSON({ fr: 0 })), /invalid/i],
+    [new Response(lottieJSON({ op: 601 })), /10 seconds/],
+  ];
+  const responses = [...failures.map(([response]) => response), new Response(lottieJSON()), new Response(png)];
+  t.mock.method(global, "fetch", async () => responses.shift());
+  await handler(discordMessage({
+    reference: { messageId: "reply-target" },
+    stickers: new Map([
+      ...failures.map((_, i) => lottieSticker(String(i))),
+      lottieSticker("123"),
+      ["png", { format: StickerFormatType.PNG, name: "png", url: "https://example.test/8.png" }],
+    ]),
+    attachments: new Map([["photo", { url: "https://example.test/a.png", contentType: "image/png" }]]),
+  }));
+  assert.equal(errors.mock.callCount(), failures.length);
+  errors.mock.calls.forEach(({ arguments: [message, error] }, i) => {
+    assert.ok(message.includes("sticker " + i));
+    assert.match(error.message, failures[i][1]);
+  });
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[0].payload, { text: "_*Alice*_\nhello" });
+  assert.equal(calls[1].payload.isAnimated, true);
+  assert.ok(Buffer.isBuffer(calls[2].payload.sticker));
+  assert.deepEqual(calls[3].payload, {
+    image: { url: "https://example.test/a.png" }, mimetype: "image/png",
+  });
+  assert.equal(links.length, calls.length);
+  calls.forEach(({ options }, i) => {
+    assert.deepEqual(options, { quoted });
+    const [id, chat, sent] = links[i];
+    assert.deepEqual([id, chat, sent.key.id], ["discord-1", "chat-a", "sent-" + (i + 1)]);
+  });
 });

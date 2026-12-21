@@ -2,8 +2,27 @@ const { StickerFormatType } = require("discord.js");
 const sharp = require("sharp");
 const { discordToWhatsAppMarkdown } = require("./helpers/markdown");
 const { gifToMp4 } = require("./helpers/gif");
+const { renderLottieWebp } = require("./helpers/lottie");
 
 const MESSAGE_GROUP_WINDOW_MS = 30_000;
+const MAX_LOTTIE_BYTES = 512 * 1024;
+
+async function readLottie(response) {
+  if (Number(response.headers.get("content-length")) > MAX_LOTTIE_BYTES) {
+    await response.body.cancel();
+    throw new Error("Discord Lottie sticker is too large");
+  }
+
+  // Content-Length can be absent or describe the compressed response.
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > MAX_LOTTIE_BYTES) throw new Error("Discord Lottie sticker is too large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
 
 function getCleanContent(message, customEmojis) {
   let cleanContent = message.cleanContent || "";
@@ -128,10 +147,17 @@ function createDiscordMessageHandler({
     messageMap.link(discordMessageId, chatId, sentMessage);
   }
 
-  async function sendSticker(chatId, discordMessageId, url, options) {
-    const response = await fetch(url);
-    if (!response.ok) {
+  async function sendSticker(chatId, discordMessageId, { url, format }, options) {
+    const lottie = format === StickerFormatType.Lottie;
+    const response = await fetch(url, lottie ? { signal: AbortSignal.timeout(10_000) } : undefined);
+    if (!response.ok || (lottie && !response.body)) {
+      await response.body?.cancel();
       throw new Error(`Could not download Discord sticker (${response.status})`);
+    }
+
+    if (lottie) {
+      const payload = await renderLottieWebp(await readLottie(response));
+      return sendMessage(chatId, discordMessageId, payload, options);
     }
 
     const input = Buffer.from(await response.arrayBuffer());
@@ -210,12 +236,8 @@ function createDiscordMessageHandler({
       for (const [, animated, , id] of customEmojis) {
         const extension = animated ? "gif" : "png";
         try {
-          await sendSticker(
-            chatId,
-            message.id,
-            `https://cdn.discordapp.com/emojis/${id}.${extension}?size=512&quality=lossless`,
-            sendOptions
-          );
+          const url = `https://cdn.discordapp.com/emojis/${id}.${extension}?size=512&quality=lossless`;
+          await sendSticker(chatId, message.id, { url }, sendOptions);
           forwarded = true;
         } catch (error) {
           console.error(`Could not forward Discord emoji ${id}:`, error);
@@ -223,18 +245,8 @@ function createDiscordMessageHandler({
       }
 
       for (const sticker of sourceMessage.stickers.values()) {
-        if (sticker.format === StickerFormatType.Lottie) {
-          console.warn(`Cannot forward Lottie Discord sticker: ${sticker.name}`);
-          continue;
-        }
-
         try {
-          await sendSticker(
-            chatId,
-            message.id,
-            sticker.url,
-            sendOptions
-          );
+          await sendSticker(chatId, message.id, sticker, sendOptions);
           forwarded = true;
         } catch (error) {
           console.error(`Could not forward Discord sticker ${sticker.name}:`, error);
