@@ -20,6 +20,8 @@ as the name and about of the repo suggests, but it **works on any discord server
 - Text and common bold, italic, bold-italic, and strikethrough formatting in
   both directions
 - Images, video, audio, and document attachments in both directions
+- WhatsApp contact cards forwarded to Discord with available names, phone
+  numbers, and email addresses, including multiple contacts in one message
 - WhatsApp video notes to Discord, plus Discord embeds and forwarded-message
   snapshots to WhatsApp
 - Replies in both directions while preserving the original message reference

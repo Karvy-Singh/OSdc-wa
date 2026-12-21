@@ -11,6 +11,24 @@ const MEDIA_TYPES = new Set([
   "videoMessage",
 ]);
 
+function formatContactCard(contact) {
+  const lines = typeof contact?.vcard === "string"
+    ? contact.vcard.split(/\r?\n/)
+    : [];
+  const values = (property) => lines.flatMap((line) => {
+    const match = line.match(/^([^:]+):(.*)$/);
+    if (!match) return [];
+    const field = match[1].split(";")[0].split(".").pop().toUpperCase();
+    const value = match[2].trim();
+    return field === property && value ? [value] : [];
+  });
+  const name = contact?.displayName || values("FN")[0] || "Unknown";
+  return [
+    `Contact: ${name}`,
+    ...values("TEL").map((phone) => `Phone: ${phone}`),
+    ...values("EMAIL").map((email) => `Email: ${email}`),
+  ].join("\n");
+}
 function createWhatsAppMessageHandler({
   baileys,
   discord,
@@ -56,16 +74,26 @@ function createWhatsAppMessageHandler({
     if (message?.reactionMessage || message?.encReactionMessage) return;
 
     const type = baileys.getContentType(message);
+
+
+
     if (!type) return;
 
     const body = message[type];
+
     let content =
-      message.conversation ||
-      body?.text ||
-      body?.caption ||
-      body?.selectedDisplayText ||
+    message.conversation ||
+    body?.text ||
+    body?.caption ||
+    body?.selectedDisplayText ||
       body?.title ||
       "";
+    if (type === "contactMessage" || type === "contactsArrayMessage") {
+      const contacts = type === "contactMessage"
+        ? [body]
+        : Array.isArray(body?.contacts) ? body.contacts : [];
+      content = contacts.map(formatContactCard).join("\n\n") || "Contact card unavailable";
+    }
     for (const mentionedJid of body?.contextInfo?.mentionedJid || []) {
       const pushName = pushNames.get(mentionedJid);
       if (pushName) {
