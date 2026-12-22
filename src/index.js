@@ -54,7 +54,7 @@ const CONTROL_SOCKET_PATH =
   process.env.CONTROL_SOCKET_PATH || path.resolve("control.sock");
 const whatsappToDiscord = new Map();
 const discordToWhatsApp = new Map();
-const messageMap = createMessageMap();
+const messageMap = createMessageMap(process.env.MESSAGE_MAP_PATH);
 const whatsappPushNames = new Map();
 const webhooks = new Map();
 const discordWebhookIds = new Set();
@@ -341,12 +341,14 @@ async function connectWhatsApp() {
 
   const { version } = await baileys.fetchLatestWaWebVersion();
 
+  const pendingMessages = new Map();
   whatsapp = baileys.default({
     auth: state,
     version,
     getMessage: async ({ remoteJid, id }) => {
       if (!remoteJid || !id) return undefined;
-      return messageMap.getWhatsAppMessageById(remoteJid, id)?.message;
+      return messageMap.getWhatsAppMessageById(remoteJid, id)?.message ||
+        pendingMessages.get(`${remoteJid}:${id}`);
     },
   });
   messageActionHandlers = createMessageActionHandlers({
@@ -355,6 +357,7 @@ async function connectWhatsApp() {
     discordGuildId: DISCORD_GUILD_ID,
     getWhatsApp: () => whatsapp,
     messageMap,
+    pushNames: whatsappPushNames,
     webhooks,
     whatsappToDiscord,
   });
@@ -413,12 +416,32 @@ async function connectWhatsApp() {
       }
     }
   );
-  whatsapp.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const message of messages) {
-      if (await messageActionHandlers.handleWhatsAppPin(message)) continue;
-      await handleWhatsAppMessage(message);
-    }
+  whatsapp.ev.on("messages.upsert", ({ messages, type }) => {
+    let previous;
+    return Promise.all(messages.map((message) => {
+      const { key, message: content } = message;
+      if (content?.editedMessage || content?.protocolMessage?.editedMessage) {
+        return messageActionHandlers.handleWhatsAppMessageUpdates(
+          [{ key, update: message }], type === "notify" ? handleWhatsAppMessage : undefined
+        );
+      }
+      if (type !== "notify") return;
+
+      // Reserve every key before awaiting the first upload, but keep send order.
+      const id = `${key.remoteJid}:${key.id}`;
+      const before = previous;
+      pendingMessages.set(id, content);
+      previous = messageMap.run(id, async () => {
+        try {
+          await before;
+          if (await messageActionHandlers.handleWhatsAppPin(message)) return;
+          await handleWhatsAppMessage(message);
+        } finally {
+          pendingMessages.delete(id);
+        }
+      });
+      return previous;
+    }));
   });
 }
 

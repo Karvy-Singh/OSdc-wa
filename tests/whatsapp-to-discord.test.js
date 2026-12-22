@@ -97,7 +97,9 @@ test("forwards converted text through the webhook with sender identity and safe 
     files: [],
     allowedMentions: { parse: [] },
   }]);
-  assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming]);
+  const [discordId, chatId, { bridge, ...message }] = links[0];
+  assert.deepEqual([discordId, chatId, message], ["webhook-1", "chat-a", incoming]);
+  assert.equal(bridge.channelId, "channel-a");
   assert.deepEqual(invalidatedChats, ["chat-a"]);
 });
 
@@ -361,7 +363,9 @@ test("forwards a single contact with phone and email", async () => {
   assert.equal(webhookCalls.length, 1);
   assert.equal(webhookCalls[0].content,
     "Contact: Ali Khan\nPhone: +9253454353545\nEmail: ali@example.com");
-  assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming]);
+  const [discordId, chatId, { bridge, ...message }] = links[0];
+  assert.deepEqual([discordId, chatId, message], ["webhook-1", "chat-a", incoming]);
+  assert.equal(bridge.channelId, "channel-a");
 });
 
 test("forwards all contacts in an array", async () => {

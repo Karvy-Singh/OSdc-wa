@@ -25,7 +25,8 @@ as the name and about of the repo suggests, but it **works on any discord server
 - WhatsApp video notes to Discord, plus Discord embeds and forwarded-message
   snapshots to WhatsApp
 - Replies in both directions while preserving the original message reference
-- Text edits, message deletions, and WhatsApp revocations in both directions
+- Text and caption edits, attachment changes, message deletions, and WhatsApp
+  revocations in both directions
 - Unicode reaction additions and removals in both directions
 - Pin and unpin changes in both directions
 - WhatsApp mentions displayed with known contact names when available
@@ -143,12 +144,29 @@ only needs to be scanned once. This directory and `.env` are ignored by Git.
 Treat both as secrets and include the credentials directory when backing up or
 moving the service.
 
-## Limitations
+## Edits and restarts
 
-The bridge keeps message links in memory, up to the latest 10,000 Discord
-messages. Restarting the process clears those links, so replies and actions on
-older messages cannot be mirrored after a restart. New messages continue to
-work normally.
+Discord text and files arrive as separate WhatsApp messages. Editing the
+caption updates the text, not the file. WhatsApp cannot replace a file in
+place, so the bridge sends new attachments and embed previews first, then
+tries to revoke the removed ones. WhatsApp may refuse old edits or revokes.
+
+A WhatsApp caption edit updates the Discord post or reply embed without
+uploading the file again. An empty caption clears the text. A different file
+replaces the attachment; a text-only replacement removes it. Repeated updates
+and older revisions are ignored. Edits with the same timestamp are processed
+in arrival order, so a late preview can still be added.
+
+The last 10,000 Discord message links stay in memory by default. To keep
+edits working after restart, set `MESSAGE_MAP_PATH=auth_info_baileys/message-map.sqlite`
+in `.env` on Node.js 22.13+ with built-in SQLite. Use one private database
+per bridge. It holds IDs, edit fingerprints, and the per-message secrets
+Baileys needs for encrypted edits, **not** captions or files. Protect it like
+the session itself (owner-only `0600` on Unix, private directory on Windows).
+The bridge falls back to memory if it cannot open the store. Restored links
+do not include the message body needed for WhatsApp quote previews.
+
+## Limitations
 
 Discord custom emoji reactions cannot be represented by WhatsApp. In addition,
 all Discord users act through the one connected WhatsApp account, and WhatsApp
@@ -220,5 +238,5 @@ QR code. Deleting this directory intentionally removes the saved session.
 
 **Edits, replies, reactions, or pins do not mirror for an older message**
 
-Message relationships are held in memory and only exist for messages observed
-during the current process run. Restarting the service clears them.
+Check `MESSAGE_MAP_PATH` and the startup logs. Messages sent before storage
+was enabled, evicted links, and deleted messages cannot be recovered.

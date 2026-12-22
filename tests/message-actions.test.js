@@ -1,14 +1,19 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { createMessageActionHandlers } = require("../src/helpers/message-actions");
 const { createMessageMap } = require("../src/helpers/message-map");
+const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
 function waMessage(id = "wa-1") {
   return { key: { remoteJid: "chat-a", id } };
 }
 
-function createHarness() {
+function createHarness(messageMap = createMessageMap()) {
+  const downloads = [];
   const sent = [];
   const deleted = [];
   const reacted = [];
@@ -36,8 +41,8 @@ function createHarness() {
       ]),
     },
   };
-  const messageMap = createMessageMap();
   const whatsapp = {
+    profilePictureUrl: async () => undefined,
     async sendMessage(chatId, payload) {
       sent.push({ chatId, payload });
     },
@@ -56,10 +61,15 @@ function createHarness() {
     },
   };
   const webhook = {
+    send: async () => ({ id: "discord-1" }),
     async editMessage(id, payload) { webhookEdits.push({ id, payload }); },
   };
-  const handlers = createMessageActionHandlers({
+  const options = {
     baileys: {
+      async downloadMediaMessage({ message }) {
+        downloads.push(message);
+        return Buffer.from("photo");
+      },
       WAMessageStubType: { REVOKE: 1 },
       normalizeMessageContent: (message) => message,
       getContentType: (message) => Object.keys(message || {})[0],
@@ -75,9 +85,13 @@ function createHarness() {
     messageMap,
     webhooks: new Map([["channel-a", webhook]]),
     whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
-  });
+  };
+  const handlers = createMessageActionHandlers(options);
+  const forward = createWhatsAppMessageHandler({ ...options, whatsapp });
   return {
     channel,
+    downloads,
+    forward,
     deleted,
     discordMessage,
     edited,
@@ -109,6 +123,21 @@ test("Discord deletion revokes every linked WhatsApp output", async () => {
     { chatId: "chat-a", payload: { delete: second.key } },
   ]);
   assert.deepEqual(messageMap.getWhatsAppMessages("discord-1"), []);
+});
+
+test("an echoed media revoke leaves the Discord source and the other outputs alone", async () => {
+  const { handlers, messageMap, deleted, sent } = createHarness();
+  const text = { ...waMessage(), bridge: { part: "text" } };
+  const photo = { ...waMessage("wa-2"), bridge: { part: "file:a" } };
+  messageMap.link("discord-1", "chat-a", text);
+  messageMap.link("discord-1", "chat-a", photo);
+  await handlers.handleWhatsAppMessageUpdates([{
+    key: { ...photo.key, fromMe: true }, update: { messageStubType: 1 },
+  }]);
+  assert.deepEqual(deleted, []);
+  assert.equal(messageMap.getDiscordMessageId("chat-a", "wa-2"), undefined);
+  await handlers.handleDiscordMessageDelete({ id: "discord-1", guildId: "guild-a" });
+  assert.deepEqual(sent, [{ chatId: "chat-a", payload: { delete: text.key } }]);
 });
 
 test("WhatsApp revocation deletes and unlinks the mapped Discord message", async () => {
@@ -169,6 +198,94 @@ test("forwards raw WhatsApp protocol edit updates", async () => {
       allowedMentions: { parse: [] },
     },
   }]);
+});
+
+function edit(message, messageTimestamp) {
+  return {
+    key: waMessage().key,
+    update: { messageTimestamp, message: { editedMessage: { message } } },
+  };
+}
+
+test("a folded notification creates one post, later edits only patch it", async () => {
+  const { forward, handlers, webhookEdits, webhook } = createHarness();
+  const posts = [];
+  webhook.send = async ({ content }) => { posts.push(content); return { id: "discord-1" }; };
+  const first = edit({ conversation: "one" }, 1);
+  await handlers.handleWhatsAppMessageUpdates([first], forward);
+  await handlers.handleWhatsAppMessageUpdates([edit({ conversation: "two" }, 2)], forward);
+  await handlers.handleWhatsAppMessageUpdates([first], forward);
+  assert.deepEqual(posts, ["one"]);
+  assert.deepEqual(webhookEdits.map(({ payload }) => payload.content), ["two"]);
+});
+
+test("a caption clear keeps the file, a replacement downloads once, and a text edit drops it", async () => {
+  const { downloads, forward, handlers, webhookEdits } = createHarness();
+  const image = { mimetype: "image/jpeg", directPath: "/one", caption: "first" };
+  await forward({ ...waMessage(), message: { imageMessage: image } });
+  const update = handlers.handleWhatsAppMessageUpdates;
+  const clear = edit({ imageMessage: { caption: "" } }, 2);
+  await Promise.all([update([clear]), update([clear])]);
+  const next = { imageMessage: { ...image, directPath: "/two", caption: "*next*" } };
+  await update([edit(next, 4), edit(next, 4), edit({ imageMessage: image }, 3)]);
+  await update([edit({ conversation: "text only" }, 5)]);
+
+  assert.deepEqual(downloads, [{ imageMessage: image }, next]);
+  assert.deepEqual(webhookEdits.map(({ payload }) => payload.content), ["", "**next**", "text only"]);
+  assert.equal(webhookEdits[0].payload.attachments, undefined);
+  assert.equal(webhookEdits[0].payload.files, undefined);
+  assert.deepEqual(webhookEdits[1].payload.attachments, []);
+  assert.equal(webhookEdits[1].payload.files[0].name, "whatsapp-wa-1.jpeg");
+  assert.deepEqual(webhookEdits[2].payload.attachments, []);
+});
+
+test("a restarted bridge edits the original photo without downloading it again", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+  const file = path.join(dir, "links.sqlite");
+  let map = createMessageMap(file);
+  t.after(() => {
+    map.close();
+    fs.rmSync(dir, { force: true, recursive: true });
+  });
+  const photo = { caption: "private caption", fileSha256: Buffer.from("same file") };
+  await createHarness(map).forward({
+    ...waMessage(),
+    message: { imageMessage: photo, messageContextInfo: { messageSecret: new Uint8Array(32) } },
+  });
+  map.close();
+  assert.equal(fs.readFileSync(file).includes(photo.caption), false);
+
+  map = createMessageMap(file);
+  const { downloads, handlers, webhookEdits } = createHarness(map);
+  const changed = { imageMessage: { ...photo, caption: "changed" } };
+  await handlers.handleWhatsAppMessageUpdates([{
+    key: waMessage("envelope").key,
+    update: { message: { protocolMessage: { key: waMessage().key, timestampMs: 2200, editedMessage: changed } } },
+  }, edit(changed, 2), edit({ imageMessage: photo }, 1)]);
+  assert.deepEqual(downloads, []);
+  assert.deepEqual(webhookEdits, [{
+    id: "discord-1", payload: { content: "changed", allowedMentions: { parse: [] } },
+  }]);
+  const original = map.getWhatsAppMessage("discord-1").message;
+  assert.ok(original.messageContextInfo.messageSecret instanceof Uint8Array);
+});
+
+test("retry a failed edit but don't recreate a deleted Discord message", async (t) => {
+  const { handlers, messageMap, forward, webhook, webhookEdits } = createHarness();
+  t.mock.method(console, "error", () => {});
+  await forward({ ...waMessage(), message: { conversation: "before" } });
+  const send = webhook.editMessage;
+  const change = edit({ conversation: "edited" }, 2);
+  webhook.editMessage = async () => { throw new Error("offline"); };
+  await handlers.handleWhatsAppMessageUpdates([change]);
+  webhook.editMessage = send;
+  await handlers.handleWhatsAppMessageUpdates([change, change]);
+  assert.equal(webhookEdits.length, 1);
+
+  webhook.editMessage = async () => { throw Object.assign(new Error("Unknown Message"), { code: 10008 }); };
+  await handlers.handleWhatsAppMessageUpdates([edit({ conversation: "gone" }, 3)]);
+  assert.equal(messageMap.getWhatsAppMessage("discord-1"), undefined);
+  assert.equal(messageMap.getDiscordMessageId("chat-a", "wa-1"), undefined);
 });
 
 test("ignores the WhatsApp echo of a Discord edit", async () => {

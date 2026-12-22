@@ -1,6 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { createMessageMap } = require("../src/helpers/message-map");
 
 function whatsappMessage(chatId, id) {
@@ -34,6 +37,10 @@ test("keeps identical WhatsApp IDs in different chats distinct", () => {
   assert.deepEqual(map.getWhatsAppMessages("discord-1"), [first, second]);
   assert.equal(map.getDiscordMessageId("chat-a", "same-id"), "discord-1");
   assert.equal(map.getDiscordMessageId("chat-b", "same-id"), "discord-1");
+  assert.equal(map.getWhatsAppMessageById("chat-b", "same-id"), second);
+  map.unlinkOutput("discord-1", first);
+  assert.deepEqual(map.getWhatsAppMessages("discord-1"), [second]);
+  assert.equal(map.getDiscordMessageId("chat-a", "same-id"), undefined);
 });
 
 test("returns a defensive copy and unlinks in both directions", () => {
@@ -70,6 +77,30 @@ test("unlinking by a WhatsApp ID removes every output for that Discord message",
   assert.equal(map.unlinkWhatsAppMessage("chat-a", "wa-2"), "discord-1");
   assert.deepEqual(map.getWhatsAppMessages("discord-1"), []);
   assert.equal(map.getDiscordMessageId("chat-a", "wa-1"), undefined);
+});
+
+test("a corrupt row does not hide later links or undo deletions on restart", (t) => {
+  const { DatabaseSync } = require("node:sqlite");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+  const file = path.join(dir, "links.sqlite");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let map = createMessageMap(file);
+  for (const id of ["bad", "removed", "good"]) {
+    map.link(id, "chat-a", whatsappMessage("chat-a", id));
+  }
+  map.unlinkDiscordMessage("removed");
+  map.close();
+  const db = new DatabaseSync(file);
+  db.exec("UPDATE links SET outputs = X'00' WHERE id = 'bad'");
+  db.close();
+
+  const warnings = t.mock.method(console, "warn", () => {});
+  map = createMessageMap(file);
+  assert.equal(warnings.mock.callCount(), 1);
+  assert.equal(map.getWhatsAppMessage("bad"), undefined);
+  assert.equal(map.getWhatsAppMessage("removed"), undefined);
+  assert.equal(map.getDiscordMessageId("chat-a", "good"), "good");
+  map.close();
 });
 
 test("evicts the oldest Discord message after 10,000 entries", () => {

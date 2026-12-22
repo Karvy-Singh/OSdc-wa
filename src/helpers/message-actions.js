@@ -1,4 +1,6 @@
-const { whatsappToDiscordMarkdown } = require("./markdown");
+const { RESTJSONErrorCodes } = require("discord.js");
+const { fingerprint } = require("./message-map");
+const { readWhatsAppMessage } = require("../whatsapp-to-discord");
 
 const REACTION_SUPPRESSION_MS = 30_000;
 const PIN_SUPPRESSION_MS = 30_000;
@@ -10,6 +12,7 @@ function createMessageActionHandlers({
   discordGuildId,
   getWhatsApp,
   messageMap,
+  pushNames,
   webhooks,
   whatsappToDiscord,
 }) {
@@ -212,15 +215,22 @@ function createMessageActionHandlers({
     }
   }
 
+  function isCurrentRoute(key, message) {
+    return message.channelId && whatsappToDiscord.get(key.remoteJid) === message.channelId;
+  }
+
   async function handleDiscordMessageDelete(message) {
     if (message.guildId !== discordGuildId) return;
 
     const whatsappMessages = messageMap.getWhatsAppMessages(message.id);
-    const whatsapp = getWhatsApp();
-    if (!whatsappMessages.length || !whatsapp) return;
+    if (!whatsappMessages.length) return;
     messageMap.unlinkDiscordMessage(message.id);
+    const whatsapp = getWhatsApp();
+    if (!whatsapp) return;
 
     for (const whatsappMessage of whatsappMessages) {
+      if (whatsappMessage.bridge?.channelId) continue;
+      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage.key, message)) continue;
       try {
         await whatsapp.sendMessage(whatsappMessage.key.remoteJid, {
           delete: whatsappMessage.key,
@@ -244,6 +254,7 @@ function createMessageActionHandlers({
       );
       const whatsapp = getWhatsApp();
       if (!whatsappMessage || !whatsapp) return;
+      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage.key, reaction.message)) return;
 
       const stateKey = getWhatsAppKey(
         whatsappMessage.key.remoteJid,
@@ -290,110 +301,101 @@ function createMessageActionHandlers({
     };
   }
 
-  async function handleWhatsAppMessageUpdates(updates) {
-    for (const { key, update } of updates) {
-      const editedContent =
-        update.message?.editedMessage?.message ||
-        update.message?.protocolMessage?.editedMessage;
-      if (editedContent) {
-        if (key.fromMe) {
-          console.info("Ignoring WhatsApp edit from the linked account", {
-            chatId: key.remoteJid,
-            messageId: key.id,
-          });
-          continue;
-        }
-        if (!key.remoteJid || !key.id) {
-          console.warn("Ignoring WhatsApp edit without a complete message key", {
-            chatId: key.remoteJid,
-            messageId: key.id,
-          });
-          continue;
-        }
-
-        const discordMessageId = messageMap.getDiscordMessageId(
-          key.remoteJid,
-          key.id
-        );
-        const message = baileys.normalizeMessageContent(editedContent);
-        const type = baileys.getContentType(message);
-        const body = message?.[type];
-        const content = whatsappToDiscordMarkdown(
-          message?.conversation ||
-          body?.text ||
-          body?.caption ||
-          body?.selectedDisplayText ||
-          body?.title ||
-          ""
-        );
-
-        if (!discordMessageId) {
-          console.warn("Could not map WhatsApp edit to a Discord message", {
-            chatId: key.remoteJid,
-            messageId: key.id,
-          });
-        } else if (!content) {
-          console.warn("Ignoring WhatsApp edit without text content", {
-            chatId: key.remoteJid,
-            messageId: key.id,
-          });
-        } else {
-          try {
-            const webhook = webhooks.get(whatsappToDiscord.get(key.remoteJid));
-            if (!webhook) throw new Error("No webhook configured for channel");
-            await webhook.editMessage(discordMessageId, {
-              content,
-              allowedMentions: { parse: [] },
-            });
-          } catch (webhookError) {
-            try {
-              const discordMessage = await fetchDiscordMessage(
-                key.remoteJid,
-                discordMessageId
-              );
-              if (!discordMessage || discordMessage.webhookId) {
-                throw webhookError;
-              }
-              await discordMessage.edit({
-                embeds: [{
-                  color: 0x25d366,
-                  author: discordMessage.embeds[0]?.author,
-                  description: content,
-                  footer: { text: "Reply from WhatsApp" },
-                  timestamp: discordMessage.embeds[0]?.timestamp,
-                }],
-              });
-            } catch (error) {
-              console.error("WhatsApp -> Discord edit failed:", error);
-            }
-          }
-        }
-        continue;
-      }
-
-      if (
-        update.messageStubType !== baileys.WAMessageStubType.REVOKE ||
-        !key.remoteJid ||
-        !key.id
-      ) {
-        continue;
-      }
-
-      const discordMessageId = messageMap.unlinkWhatsAppMessage(
-        key.remoteJid,
-        key.id
-      );
-      if (!discordMessageId) continue;
-
+  async function editDiscordMessage(chatId, id, reply, content, files) {
+    const webhook = webhooks.get(whatsappToDiscord.get(chatId));
+    if (webhook && !reply) {
       try {
-        const message = await fetchDiscordMessage(
-          key.remoteJid,
-          discordMessageId
-        );
-        await message?.delete();
+        await webhook.editMessage(id, {
+          content,
+          allowedMentions: { parse: [] },
+          ...files,
+        });
+        return;
       } catch (error) {
-        console.error("WhatsApp -> Discord delete failed:", error);
+        if (reply === false || error.code === RESTJSONErrorCodes.UnknownMessage) throw error;
       }
+    }
+
+    const message = await fetchDiscordMessage(chatId, id);
+    if (!message || message.webhookId) throw new Error("Cannot edit Discord reply");
+    const embed = message.embeds[0];
+    await message.edit({
+      embeds: [{
+        color: 0x25d366,
+        author: embed?.toJSON?.().author || embed?.author,
+        description: content || undefined,
+        footer: { text: "Reply from WhatsApp" },
+        timestamp: embed?.timestamp,
+      }],
+      ...files,
+    });
+  }
+
+  async function applyWhatsAppEdit(id, original, message, timestamp) {
+    const { remoteJid } = original.key;
+    const previous = original.bridge || {};
+    const revision = timestamp || previous.revision || 0;
+    if (revision < previous.revision || previous.part) return;
+    const channelId = whatsappToDiscord.get(remoteJid);
+    if (!channelId || (previous.channelId && previous.channelId !== channelId)) return;
+
+    const source = readWhatsAppMessage(baileys, { key: original.key, message }, pushNames);
+    if (!source) return;
+    const digest = fingerprint(source.content);
+    // A caption-only media update may omit the file hash and download path.
+    const previousMedia = previous.media || null;
+    const media = source.hasMedia ? source.mediaId || previousMedia : null;
+    const changedFile = media !== previousMedia;
+    if (digest !== previous.digest || changedFile) {
+      const patch = {};
+      if (changedFile) {
+        patch.attachments = [];
+        if (media) patch.files = await source.files();
+      }
+      await editDiscordMessage(remoteJid, id, previous.reply, source.content, patch);
+      original.message = { ...message, messageContextInfo: original.message?.messageContextInfo };
+    } else if (revision === previous.revision) {
+      return;
+    }
+    original.bridge = { ...previous, digest, media, revision };
+    messageMap.save(id);
+  }
+
+  async function handleWhatsAppMessageUpdates(updates, forwardNew) {
+    for (const { key, update } of updates) {
+      const wrapped = update.message?.editedMessage?.message;
+      const protocol = (wrapped || update.message)?.protocolMessage;
+      const edited = protocol?.editedMessage || wrapped;
+      const chatId = key.remoteJid;
+      const messageId = protocol?.key?.id || key.id;
+      if (!chatId || !messageId) continue;
+      if (edited && key.fromMe) continue;
+      if (!edited && update.messageStubType !== baileys.WAMessageStubType.REVOKE) continue;
+
+      await messageMap.run(getWhatsAppKey(chatId, messageId), async () => {
+        const id = messageMap.getDiscordMessageId(chatId, messageId);
+        const original = messageMap.getWhatsAppMessageById(chatId, messageId);
+        if (!id || !original) {
+          // Baileys can fold an edit into a new notification before delivery.
+          if (wrapped && !protocol && forwardNew) await forwardNew({ ...update, key, message: wrapped });
+          return;
+        }
+        try {
+          if (edited) {
+            const timestamp = Number(protocol?.timestampMs) || Number(update.messageTimestamp) * 1000;
+            await applyWhatsAppEdit(id, original, edited, timestamp);
+          } else if (original.bridge?.part) {
+            messageMap.unlinkOutput(id, original, true);
+          } else {
+            messageMap.unlinkDiscordMessage(id);
+            const message = await fetchDiscordMessage(chatId, id);
+            await message?.delete();
+          }
+        } catch (error) {
+          if (error.code === RESTJSONErrorCodes.UnknownMessage) messageMap.unlinkDiscordMessage(id);
+          else console.error("WhatsApp -> Discord update failed:", error.message);
+        }
+      });
     }
   }
 
@@ -462,7 +464,8 @@ function createMessageActionHandlers({
 
   return {
     handleDiscordPinsUpdate,
-    handleDiscordMessageDelete,
+    handleDiscordMessageDelete: (message) =>
+      messageMap.run(message.id, () => handleDiscordMessageDelete(message)),
     handleDiscordReactionAdd: createDiscordReactionHandler(),
     handleDiscordReactionRemove: createDiscordReactionHandler(true),
     handleWhatsAppMessageUpdates,
