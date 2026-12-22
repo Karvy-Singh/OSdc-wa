@@ -16,19 +16,35 @@ function createMessageActionHandlers({
   const suppressedWhatsAppReactions = new Map();
   const forwardedDiscordReactions = new Map();
   const whatsappReactions = new Map();
-  const discordPinnedMessages = new Map();
-  const suppressedDiscordPins = new Map();
-  const suppressedWhatsAppPins = new Map();
-  const discordToWhatsApp = new Map(
-    [...whatsappToDiscord].map(([chatId, channelId]) => [channelId, chatId])
-  );
+  let pinRoutes = buildPinRoutes();
+
+  function buildPinRoutes(previous) {
+    const routes = new Map();
+    for (const [chatId, channelId] of whatsappToDiscord) {
+      const route = previous?.get(channelId);
+      routes.set(channelId, route?.chatId === chatId ? route : {
+        chatId,
+        channelId,
+        suppressedDiscord: new Map(),
+        suppressedWhatsApp: new Map(),
+      });
+    }
+    return routes;
+  }
+
+  function isCurrentPinRoute(route, chatId = route.chatId) {
+    return (
+      pinRoutes.get(route.channelId) === route &&
+      whatsappToDiscord.get(chatId) === route.channelId
+    );
+  }
 
   function getWhatsAppKey(chatId, messageId) {
     return `${chatId}:${messageId}`;
   }
 
-  function getPinKey(containerId, messageId, isPinned) {
-    return `${containerId}:${messageId}:${isPinned}`;
+  function getPinKey(messageId, isPinned) {
+    return `${messageId}:${isPinned}`;
   }
 
   function suppressPin(suppressions, key) {
@@ -77,33 +93,43 @@ function createMessageActionHandlers({
     return channel.messages.fetch(discordMessageId);
   }
 
-  async function initializeDiscordPins() {
-    for (const channelId of new Set(whatsappToDiscord.values())) {
-      try {
-        const channel = await discord.channels.fetch(channelId);
-        if (!channel?.isTextBased() || !channel.messages?.fetchPinned) continue;
-        const pinned = await channel.messages.fetchPinned();
-        discordPinnedMessages.set(channelId, new Set(pinned.keys()));
-      } catch (error) {
-        console.error("Could not initialize Discord pins:", error);
-      }
+  async function loadDiscordPins(route) {
+    try {
+      const channel = await discord.channels.fetch(route.channelId);
+      if (!channel?.isTextBased() || !channel.messages?.fetchPinned) return;
+      if (!isCurrentPinRoute(route)) return;
+      const pinned = await channel.messages.fetchPinned();
+      route.pinnedIds = new Set(pinned.keys());
+    } catch (error) {
+      console.error("Could not initialize Discord pins:", error);
     }
   }
 
-  async function forwardDiscordPin(chatId, discordMessageId, isPinned) {
+  async function initializeDiscordPins() {
+    pinRoutes = buildPinRoutes(pinRoutes);
+    const pending = [];
+    for (const route of pinRoutes.values()) {
+      if (route.pinnedIds) continue;
+      route.loading ??= loadDiscordPins(route).finally(() => {
+        route.loading = undefined;
+      });
+      pending.push(route.loading);
+    }
+    await Promise.all(pending);
+  }
+
+  async function forwardDiscordPin(route, discordMessageId, isPinned) {
     const whatsapp = getWhatsApp();
     if (!whatsapp) return;
 
+    const { chatId, suppressedWhatsApp } = route;
     const whatsappMessages = messageMap
       .getWhatsAppMessages(discordMessageId)
       .filter(({ key }) => key.remoteJid === chatId);
     for (const whatsappMessage of whatsappMessages) {
-      const suppressionKey = getPinKey(
-        chatId,
-        whatsappMessage.key.id,
-        isPinned
-      );
-      suppressPin(suppressedWhatsAppPins, suppressionKey);
+      if (!isCurrentPinRoute(route)) return;
+      const suppressionKey = getPinKey(whatsappMessage.key.id, isPinned);
+      suppressPin(suppressedWhatsApp, suppressionKey);
       try {
         await whatsapp.sendMessage(chatId, isPinned
           ? {
@@ -113,21 +139,23 @@ function createMessageActionHandlers({
           }
           : { pin: whatsappMessage.key, type: 2 });
       } catch (error) {
-        consumeSuppressedPin(suppressedWhatsAppPins, suppressionKey);
+        consumeSuppressedPin(suppressedWhatsApp, suppressionKey);
         console.error("Discord -> WhatsApp pin failed:", error);
       }
     }
   }
 
   async function handleDiscordPinsUpdate(channel) {
-    const chatId = discordToWhatsApp.get(channel.id);
-    if (!chatId || !channel.messages?.fetchPinned) return;
+    const route = pinRoutes.get(channel.id);
+    if (!route || !channel.messages?.fetchPinned) return;
 
     try {
+      if (route.loading) await route.loading;
       const pinned = await channel.messages.fetchPinned();
+      if (!isCurrentPinRoute(route)) return;
       const current = new Set(pinned.keys());
-      const previous = discordPinnedMessages.get(channel.id);
-      discordPinnedMessages.set(channel.id, current);
+      const previous = route.pinnedIds;
+      route.pinnedIds = current;
       if (!previous) return;
 
       for (const discordMessageId of new Set([...previous, ...current])) {
@@ -135,15 +163,11 @@ function createMessageActionHandlers({
         const isPinned = current.has(discordMessageId);
         if (wasPinned === isPinned) continue;
 
-        const suppressionKey = getPinKey(
-          channel.id,
-          discordMessageId,
-          isPinned
-        );
-        if (consumeSuppressedPin(suppressedDiscordPins, suppressionKey)) {
+        const suppressionKey = getPinKey(discordMessageId, isPinned);
+        if (consumeSuppressedPin(route.suppressedDiscord, suppressionKey)) {
           continue;
         }
-        await forwardDiscordPin(chatId, discordMessageId, isPinned);
+        await forwardDiscordPin(route, discordMessageId, isPinned);
       }
     } catch (error) {
       console.error("Discord -> WhatsApp pin sync failed:", error);
@@ -162,14 +186,14 @@ function createMessageActionHandlers({
       return true;
     }
 
-    const whatsappSuppressionKey = getPinKey(
-      chatId,
-      whatsappMessageId,
-      isPinned
-    );
+    const route = pinRoutes.get(whatsappToDiscord.get(chatId));
+    if (!route) return true;
+
+    const whatsappSuppressionKey = getPinKey(whatsappMessageId, isPinned);
     if (
       whatsappMessage.key.fromMe &&
-      consumeSuppressedPin(suppressedWhatsAppPins, whatsappSuppressionKey)
+      route.chatId === chatId &&
+      consumeSuppressedPin(route.suppressedWhatsApp, whatsappSuppressionKey)
     ) {
       return true;
     }
@@ -180,23 +204,16 @@ function createMessageActionHandlers({
     );
     if (!discordMessageId) return true;
 
-    const channelId = whatsappToDiscord.get(chatId);
-    const discordSuppressionKey = getPinKey(
-      channelId,
-      discordMessageId,
-      isPinned
-    );
-    suppressPin(suppressedDiscordPins, discordSuppressionKey);
+    const discordSuppressionKey = getPinKey(discordMessageId, isPinned);
     try {
       const message = await fetchDiscordMessage(chatId, discordMessageId);
-      if (!message) {
-        consumeSuppressedPin(suppressedDiscordPins, discordSuppressionKey);
-        return true;
-      }
+      if (route.loading) await route.loading;
+      if (!message || !isCurrentPinRoute(route, chatId)) return true;
+      suppressPin(route.suppressedDiscord, discordSuppressionKey);
       if (isPinned) await message.pin("Mirrored WhatsApp pin");
       else await message.unpin("Mirrored WhatsApp unpin");
     } catch (error) {
-      consumeSuppressedPin(suppressedDiscordPins, discordSuppressionKey);
+      consumeSuppressedPin(route.suppressedDiscord, discordSuppressionKey);
       console.error("WhatsApp -> Discord pin failed:", error);
     }
     return true;
