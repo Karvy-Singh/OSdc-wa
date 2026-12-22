@@ -1,3 +1,8 @@
+const {
+  isContactJid,
+  isGroupJid,
+  resolveMappedChatId,
+} = require("./helpers/bridge-control");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
 const { renderWebpSticker } = require("./helpers/sticker");
@@ -40,16 +45,23 @@ function createWhatsAppMessageHandler({
   invalidateDiscordSenderContext = () => { },
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
-    const chatId = whatsappMessage.key.remoteJid;
-    const discordChannelId = whatsappToDiscord.get(chatId);
+    const rawChatId = whatsappMessage.key.remoteJid;
+    const chatId = resolveMappedChatId(whatsappToDiscord, whatsappMessage.key);
+    const discordChannelId = chatId ? whatsappToDiscord.get(chatId) : undefined;
     if (!discordChannelId) return;
     const webhook = webhooks.get(discordChannelId);
     if (!webhook) return;
 
+    const isGroupChat =
+      isGroupJid(rawChatId) ||
+      (!isContactJid(rawChatId) && Boolean(whatsappMessage.key.participant));
+
     if (whatsappMessage.pushName) {
-      const senderJids = whatsappMessage.key.participant
+      const senderJids = isGroupChat
         ? [whatsappMessage.key.participant, whatsappMessage.key.participantAlt]
-        : [chatId, whatsappMessage.key.remoteJidAlt];
+        : !whatsappMessage.key.fromMe
+          ? [rawChatId, whatsappMessage.key.remoteJidAlt]
+          : [];
       for (const jid of senderJids) {
         if (jid) pushNames.set(jid, whatsappMessage.pushName);
       }
@@ -108,13 +120,18 @@ function createWhatsAppMessageHandler({
     invalidateDiscordSenderContext(chatId);
 
     try {
-      const senderId =
-        whatsappMessage.key.participantAlt ||
-        whatsappMessage.key.participant ||
-        whatsappMessage.key.remoteJidAlt ||
-        chatId;
+      const senderId = isGroupChat
+        ? whatsappMessage.key.participantAlt ||
+          whatsappMessage.key.participant ||
+          chatId
+        : whatsappMessage.key.remoteJidAlt || rawChatId || chatId;
       const senderName =
-        whatsappMessage.pushName || senderId.split("@")[0] || "Unknown";
+        whatsappMessage.pushName ||
+        pushNames.get(senderId) ||
+        pushNames.get(rawChatId) ||
+        pushNames.get(chatId) ||
+        senderId.split("@")[0] ||
+        "Unknown";
       const quotedDiscordMessageId = messageMap.getDiscordMessageId(
         chatId,
         body?.contextInfo?.stanzaId

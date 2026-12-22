@@ -13,12 +13,15 @@ function createMessageMap() {
     discordToWhatsApp.delete(discordMessageId);
 
     for (const whatsappMessage of whatsappMessages) {
-      const whatsappKey = getWhatsAppKey(
+      const chatIds = [
         whatsappMessage.key.remoteJid,
-        whatsappMessage.key.id
-      );
-      if (whatsappToDiscord.get(whatsappKey) === discordMessageId) {
-        whatsappToDiscord.delete(whatsappKey);
+        whatsappMessage.key.remoteJidAlt,
+      ].filter(Boolean);
+      for (const chatId of chatIds) {
+        const whatsappKey = getWhatsAppKey(chatId, whatsappMessage.key.id);
+        if (whatsappToDiscord.get(whatsappKey) === discordMessageId) {
+          whatsappToDiscord.delete(whatsappKey);
+        }
       }
     }
 
