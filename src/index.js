@@ -113,10 +113,11 @@ function applyBridgeConfig({ bridgeMap, webhookUrls, fallbackWebhookUrl }) {
   console.log(
     `Bridge mappings loaded: ${whatsappToDiscord.size} WhatsApp chat(s), ${webhooks.size} Discord channel(s)`
   );
+  return messageActionHandlers?.initializeDiscordPins();
 }
 
 function reloadBridgeMappings() {
-  applyBridgeConfig(getBridgeConfig());
+  return applyBridgeConfig(getBridgeConfig());
 }
 
 function persistBridgeConfig(bridgeMap, webhookUrls) {
@@ -130,11 +131,11 @@ function persistBridgeConfig(bridgeMap, webhookUrls) {
   fs.chmodSync(BRIDGE_CONFIG_PATH, 0o600);
 }
 
-reloadBridgeMappings();
-
 let whatsapp;
 let baileys;
 let messageActionHandlers;
+
+reloadBridgeMappings();
 
 function rememberGroups(groups) {
   availableGroups.clear();
@@ -261,7 +262,7 @@ async function addMapping({ chatId, channelId }) {
   bridgeMap[chatId] = channelId;
 
   persistBridgeConfig(bridgeMap, webhookUrls);
-  applyBridgeConfig({
+  await applyBridgeConfig({
     bridgeMap,
     webhookUrls,
     fallbackWebhookUrl: activeBridgeConfig.fallbackWebhookUrl,
@@ -278,7 +279,7 @@ async function removeMapping(chatId) {
   delete bridgeMap[chatId];
   const webhookUrls = getPersistedWebhookUrls();
   persistBridgeConfig(bridgeMap, webhookUrls);
-  applyBridgeConfig({
+  await applyBridgeConfig({
     bridgeMap,
     webhookUrls,
     fallbackWebhookUrl: activeBridgeConfig.fallbackWebhookUrl,
@@ -323,9 +324,9 @@ discord.on("channelPinsUpdate", (channel) =>
   messageActionHandlers?.handleDiscordPinsUpdate(channel)
 );
 
-process.on("SIGHUP", () => {
+process.on("SIGHUP", async () => {
   try {
-    reloadBridgeMappings();
+    await reloadBridgeMappings();
   } catch (error) {
     console.error(
       "Could not reload bridge mappings; keeping the current configuration:",
