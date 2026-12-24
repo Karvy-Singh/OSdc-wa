@@ -125,6 +125,16 @@ test("Discord deletion revokes every linked WhatsApp output", async () => {
   assert.deepEqual(messageMap.getWhatsAppMessages("discord-1"), []);
 });
 
+test("deleting the Discord copy revokes a message that came from WhatsApp", async () => {
+  const { forward, handlers, sent } = createHarness();
+  const message = waMessage();
+  await forward({ ...message, message: { conversation: "hello" } });
+
+  await handlers.handleDiscordMessageDelete({ id: "discord-1", guildId: "guild-a" });
+
+  assert.deepEqual(sent, [{ chatId: "chat-a", payload: { delete: message.key } }]);
+});
+
 test("an echoed media revoke leaves the Discord source and the other outputs alone", async () => {
   const { handlers, messageMap, deleted, sent } = createHarness();
   const text = { ...waMessage(), bridge: { part: "text" } };

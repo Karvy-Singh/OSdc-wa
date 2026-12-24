@@ -229,7 +229,6 @@ function createMessageActionHandlers({
     if (!whatsapp) return;
 
     for (const whatsappMessage of whatsappMessages) {
-      if (whatsappMessage.bridge?.channelId) continue;
       if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage.key, message)) continue;
       try {
         await whatsapp.sendMessage(whatsappMessage.key.remoteJid, {
