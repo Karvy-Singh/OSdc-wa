@@ -31,7 +31,10 @@ const {
 const qrcode = require("qrcode-terminal");
 const { createDiscordMessageHandler } = require("./discord-to-whatsapp");
 const { createControlServer, listenOnSocket } = require("./control-server");
-const { createBridgeController } = require("./helpers/bridge-control");
+const {
+  createBridgeController,
+  resolveMappedChatId,
+} = require("./helpers/bridge-control");
 const { createMessageActionHandlers } = require("./helpers/message-actions");
 const { createMessageMap } = require("./helpers/message-map");
 const { createDiscordWebhooks } = require("./helpers/webhooks");
@@ -344,9 +347,18 @@ async function connectWhatsApp() {
   whatsapp = baileys.default({
     auth: state,
     version,
-    getMessage: async ({ remoteJid, id }) => {
+    getMessage: async ({ remoteJid, remoteJidAlt, id }) => {
       if (!remoteJid || !id) return undefined;
-      return messageMap.getWhatsAppMessageById(remoteJid, id)?.message;
+      const chatId =
+        resolveMappedChatId(
+          whatsappToDiscord,
+          { remoteJid, remoteJidAlt },
+          bridgeController.getContactAliases
+        ) || remoteJid;
+      return (
+        messageMap.getWhatsAppMessageById(chatId, id)?.message ||
+        messageMap.getWhatsAppMessageById(remoteJid, id)?.message
+      );
     },
   });
   messageActionHandlers = createMessageActionHandlers({
@@ -357,6 +369,7 @@ async function connectWhatsApp() {
     messageMap,
     webhooks,
     whatsappToDiscord,
+    getContactAliases: bridgeController.getContactAliases,
   });
   if (discord.isReady()) await messageActionHandlers.initializeDiscordPins();
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
@@ -369,6 +382,7 @@ async function connectWhatsApp() {
     pushNames: whatsappPushNames,
     invalidateDiscordSenderContext:
       handleDiscordMessage.invalidateSenderContext,
+    getContactAliases: bridgeController.getContactAliases,
   });
   whatsapp.ev.on("creds.update", saveCreds);
   whatsapp.ev.on("messages.update", (updates) =>

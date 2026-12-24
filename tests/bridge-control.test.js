@@ -561,3 +561,243 @@ test("contact mappings route two-way messages, edits, reactions, and pins withou
     },
   ]);
 });
+
+test("routes LID-only events and message actions through discovered PN/LID aliases", async (t) => {
+  const contactJid = "15551234567@s.whatsapp.net";
+  const contactLid = "105252938350827@lid";
+  const lidOnlyChat = "200000000000000@lid";
+  const lidOnlyPn = "15558889999@s.whatsapp.net";
+  const channelId = "222222222222222222";
+  const bobChannelId = "333333333333333333";
+
+  const { controller, pushNames, whatsappToDiscord } =
+    await startControlHarness(t, {
+      initialMappings: [
+        [contactJid, channelId],
+        [lidOnlyChat, bobChannelId],
+      ],
+    });
+
+  controller.rememberContacts([
+    {
+      id: contactJid,
+      lid: contactLid,
+      name: "Alice",
+      notify: "Alice",
+    },
+    {
+      id: lidOnlyChat,
+      phoneNumber: lidOnlyPn,
+      notify: "Bob",
+    },
+  ]);
+
+  const messageMap = createMessageMap();
+  const webhookSends = [];
+  const webhookEdits = [];
+  const whatsappSends = [];
+  const reactionsAdded = [];
+  const reactionsRemoved = [];
+  const pinnedIds = new Set();
+  let pinnedDiscordMessage = false;
+  let deletedDiscordMessage = false;
+
+  const webhook = {
+    async send(payload) {
+      webhookSends.push(payload);
+      return { id: `discord-${webhookSends.length}` };
+    },
+    async editMessage(id, payload) {
+      webhookEdits.push({ id, payload });
+    },
+  };
+  const discordMessageRecord = {
+    id: "discord-1",
+    reactions: {
+      cache: new Map([
+        [
+          "thumbsup",
+          {
+            emoji: { id: null, name: "👍" },
+            users: { remove: async (id) => reactionsRemoved.push(id) },
+          },
+        ],
+      ]),
+    },
+    async react(emoji) {
+      reactionsAdded.push(emoji);
+    },
+    async pin() {
+      pinnedDiscordMessage = true;
+    },
+    async delete() {
+      deletedDiscordMessage = true;
+    },
+  };
+  const channel = {
+    id: channelId,
+    isTextBased: () => true,
+    isSendable: () => true,
+    messages: {
+      fetch: async () => discordMessageRecord,
+      fetchPinned: async () =>
+        new Map([...pinnedIds].map((id) => [id, { id }])),
+    },
+  };
+  const bobChannel = {
+    id: bobChannelId,
+    isTextBased: () => true,
+    isSendable: () => true,
+    messages: {
+      fetch: async () => discordMessageRecord,
+      fetchPinned: async () => new Map(),
+    },
+  };
+  const discord = {
+    user: { id: "bridge-bot" },
+    channels: {
+      fetch: async (id) => (id === bobChannelId ? bobChannel : channel),
+    },
+  };
+  const whatsapp = {
+    profilePictureUrl: async (jid) => `https://example.test/${jid}.png`,
+    async sendMessage(chatId, payload, options) {
+      whatsappSends.push({ chatId, payload, options });
+      return { key: { remoteJid: chatId, id: `wa-out-${whatsappSends.length}` } };
+    },
+  };
+  const baileys = {
+    WAMessageStubType: { REVOKE: 1 },
+    normalizeMessageContent: (message) => message,
+    getContentType: (message) => Object.keys(message || {})[0],
+  };
+
+  const handleWhatsAppMessage = createWhatsAppMessageHandler({
+    baileys,
+    discord,
+    webhooks: new Map([
+      [channelId, webhook],
+      [bobChannelId, webhook],
+    ]),
+    whatsapp,
+    whatsappToDiscord,
+    messageMap,
+    pushNames,
+    getContactAliases: controller.getContactAliases,
+  });
+  const actions = createMessageActionHandlers({
+    baileys,
+    discord,
+    discordGuildId: "guild-1",
+    getWhatsApp: () => whatsapp,
+    messageMap,
+    webhooks: new Map([
+      [channelId, webhook],
+      [bobChannelId, webhook],
+    ]),
+    whatsappToDiscord,
+    getContactAliases: controller.getContactAliases,
+  });
+  await actions.initializeDiscordPins();
+
+  // LID-only incoming message (no remoteJidAlt) resolves to PN-mapped channel.
+  await handleWhatsAppMessage({
+    messageTimestamp: 1700000000,
+    message: { conversation: "hello via lid only" },
+    key: { id: "wa-lid-1", remoteJid: contactLid, fromMe: false },
+  });
+  assert.equal(webhookSends.length, 1);
+  assert.equal(webhookSends[0].username, "Alice");
+  assert.equal(
+    webhookSends[0].avatarURL,
+    `https://example.test/${contactJid}.png`
+  );
+  assert.equal(webhookSends[0].content, "hello via lid only");
+  assert.equal(messageMap.getDiscordMessageId(contactJid, "wa-lid-1"), "discord-1");
+
+  // LID-only edit resolves to the mapped contact chat.
+  await actions.handleWhatsAppMessageUpdates([
+    {
+      key: { id: "wa-lid-1", remoteJid: contactLid, fromMe: false },
+      update: {
+        message: { editedMessage: { message: { conversation: "edited via lid" } } },
+      },
+    },
+  ]);
+  assert.deepEqual(webhookEdits, [
+    {
+      id: "discord-1",
+      payload: { content: "edited via lid", allowedMentions: { parse: [] } },
+    },
+  ]);
+
+  // LID-only reaction add and PN-only removal share the canonical sender identity.
+  await actions.handleWhatsAppReactions([
+    {
+      key: { id: "wa-lid-1", remoteJid: contactLid },
+      reaction: { text: "👍", key: { remoteJid: contactLid, fromMe: false } },
+    },
+  ]);
+  await actions.handleWhatsAppReactions([
+    {
+      key: { id: "wa-lid-1", remoteJid: contactLid },
+      reaction: { text: "", key: { remoteJid: contactJid, fromMe: false } },
+    },
+  ]);
+  assert.deepEqual(reactionsAdded, ["👍"]);
+  assert.deepEqual(reactionsRemoved, ["bridge-bot"]);
+
+  // Discord reaction -> WhatsApp echo coming back on LID is suppressed cleanly.
+  await actions.handleDiscordReactionAdd(
+    {
+      emoji: { id: null, name: "🔥" },
+      message: { id: "discord-1", guildId: "guild-1" },
+    },
+    { id: "user-1", bot: false }
+  );
+  await actions.handleWhatsAppReactions([
+    {
+      key: { id: "wa-lid-1", remoteJid: contactLid },
+      reaction: { text: "🔥", key: { remoteJid: contactLid, fromMe: true } },
+    },
+  ]);
+  assert.deepEqual(reactionsAdded, ["👍"]);
+
+  // Discord pin forwards for the LID-only WhatsApp message, and LID-only WhatsApp pin forwards to Discord.
+  pinnedIds.add("discord-1");
+  await actions.handleDiscordPinsUpdate(channel);
+  assert.equal(whatsappSends.at(-1).chatId, contactJid);
+  assert.equal(whatsappSends.at(-1).payload.pin.id, "wa-lid-1");
+
+  const handledPin = await actions.handleWhatsAppPin({
+    key: { remoteJid: contactLid, fromMe: false },
+    message: {
+      pinInChatMessage: {
+        type: 1,
+        key: { id: "wa-lid-1", remoteJid: contactLid },
+      },
+    },
+  });
+  assert.equal(handledPin, true);
+  assert.equal(pinnedDiscordMessage, true);
+
+  // LID-only revoke deletes and unlinks the mapped Discord message.
+  await actions.handleWhatsAppMessageUpdates([
+    {
+      key: { id: "wa-lid-1", remoteJid: contactLid, fromMe: false },
+      update: { messageStubType: baileys.WAMessageStubType.REVOKE },
+    },
+  ]);
+  assert.equal(deletedDiscordMessage, true);
+  assert.equal(messageMap.getDiscordMessageId(contactJid, "wa-lid-1"), undefined);
+
+  // Reverse direction: PN-only event routes to LID-mapped contact chat.
+  await handleWhatsAppMessage({
+    messageTimestamp: 1700000001,
+    message: { conversation: "hello via pn only" },
+    key: { id: "wa-pn-1", remoteJid: lidOnlyPn, fromMe: false },
+  });
+  assert.equal(webhookSends.length, 2);
+  assert.equal(webhookSends[1].username, "Bob");
+  assert.equal(webhookSends[1].content, "hello via pn only");
+});

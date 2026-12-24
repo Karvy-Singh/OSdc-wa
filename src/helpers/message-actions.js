@@ -13,6 +13,7 @@ function createMessageActionHandlers({
   messageMap,
   webhooks,
   whatsappToDiscord,
+  getContactAliases,
 }) {
   const suppressedWhatsAppReactions = new Map();
   const forwardedDiscordReactions = new Map();
@@ -126,7 +127,13 @@ function createMessageActionHandlers({
     const { chatId, suppressedWhatsApp } = route;
     const whatsappMessages = messageMap
       .getWhatsAppMessages(discordMessageId)
-      .filter(({ key }) => key.remoteJid === chatId || key.remoteJidAlt === chatId);
+      .filter(
+        ({ key }) =>
+          key.remoteJid === chatId ||
+          key.remoteJidAlt === chatId ||
+          resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ===
+            chatId
+      );
     for (const whatsappMessage of whatsappMessages) {
       if (!isCurrentPinRoute(route)) return;
       const suppressionKey = getPinKey(whatsappMessage.key.id, isPinned);
@@ -182,10 +189,14 @@ function createMessageActionHandlers({
 
     const rawChatId = pin.key?.remoteJid || whatsappMessage.key.remoteJid;
     const chatId =
-      resolveMappedChatId(whatsappToDiscord, {
-        remoteJid: rawChatId,
-        remoteJidAlt: pin.key?.remoteJidAlt || whatsappMessage.key.remoteJidAlt,
-      }) || rawChatId;
+      resolveMappedChatId(
+        whatsappToDiscord,
+        {
+          remoteJid: rawChatId,
+          remoteJidAlt: pin.key?.remoteJidAlt || whatsappMessage.key.remoteJidAlt,
+        },
+        getContactAliases
+      ) || rawChatId;
     const whatsappMessageId = pin.key?.id;
     const isPinned = pin.type === 1;
     if (!chatId || !whatsappMessageId || (!isPinned && pin.type !== 2)) {
@@ -268,10 +279,13 @@ function createMessageActionHandlers({
       const whatsapp = getWhatsApp();
       if (!whatsappMessage || !whatsapp) return;
 
-      const stateKey = getWhatsAppKey(
-        whatsappMessage.key.remoteJid,
-        whatsappMessage.key.id
-      );
+      const chatId =
+        resolveMappedChatId(
+          whatsappToDiscord,
+          whatsappMessage.key,
+          getContactAliases
+        ) || whatsappMessage.key.remoteJid;
+      const stateKey = getWhatsAppKey(chatId, whatsappMessage.key.id);
       const emoji = reaction.emoji.name;
       const previousForwarded = forwardedDiscordReactions.get(stateKey);
       if (isRemoval) {
@@ -288,7 +302,7 @@ function createMessageActionHandlers({
 
       const whatsappText = isRemoval ? "" : emoji;
       suppressWhatsAppReaction(
-        whatsappMessage.key.remoteJid,
+        chatId,
         whatsappMessage.key.id,
         whatsappText
       );
@@ -304,7 +318,7 @@ function createMessageActionHandlers({
           forwardedDiscordReactions.delete(stateKey);
         }
         consumeSuppressedWhatsAppReaction(
-          whatsappMessage.key.remoteJid,
+          chatId,
           whatsappMessage.key.id,
           whatsappText
         );
@@ -315,7 +329,9 @@ function createMessageActionHandlers({
 
   async function handleWhatsAppMessageUpdates(updates) {
     for (const { key, update } of updates) {
-      const chatId = resolveMappedChatId(whatsappToDiscord, key) || key.remoteJid;
+      const chatId =
+        resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ||
+        key.remoteJid;
       const editedContent =
         update.message?.editedMessage?.message ||
         update.message?.protocolMessage?.editedMessage;
@@ -423,7 +439,9 @@ function createMessageActionHandlers({
 
   async function handleWhatsAppReactions(reactions) {
     for (const { key, reaction } of reactions) {
-      const chatId = resolveMappedChatId(whatsappToDiscord, key) || key.remoteJid;
+      const chatId =
+        resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ||
+        key.remoteJid;
       if (!chatId || !key.id) continue;
 
       const text = reaction.text || "";
@@ -442,13 +460,16 @@ function createMessageActionHandlers({
 
       const stateKey = getWhatsAppKey(chatId, key.id);
       const reactionsBySender = whatsappReactions.get(stateKey) || new Map();
-      const senderId = isContactJid(reaction.key?.remoteJid)
-        ? reaction.key?.remoteJidAlt || reaction.key?.remoteJid || "unknown"
+      const rawSenderId = isContactJid(reaction.key?.remoteJid)
+        ? reaction.key?.remoteJidAlt || reaction.key?.remoteJid
         : reaction.key?.participantAlt ||
           reaction.key?.participant ||
           reaction.key?.remoteJidAlt ||
-          reaction.key?.remoteJid ||
-          "unknown";
+          reaction.key?.remoteJid;
+      const senderId =
+        (isContactJid(rawSenderId) && getContactAliases?.(rawSenderId)?.[0]) ||
+        rawSenderId ||
+        "unknown";
       const previousText = reactionsBySender.get(senderId);
 
       try {

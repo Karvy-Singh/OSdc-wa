@@ -22,15 +22,24 @@ function getChatType(chatId) {
   return null;
 }
 
-function resolveMappedChatId(whatsappToDiscord, key) {
+function resolveMappedChatId(whatsappToDiscord, key, getContactAliases) {
   if (!key?.remoteJid) return undefined;
   if (whatsappToDiscord.has(key.remoteJid)) return key.remoteJid;
-  if (
-    !isGroupJid(key.remoteJid) &&
-    key.remoteJidAlt &&
-    whatsappToDiscord.has(key.remoteJidAlt)
-  ) {
-    return key.remoteJidAlt;
+  if (isGroupJid(key.remoteJid)) return undefined;
+
+  const normalizedRemote = normalizeContactJid(key.remoteJid);
+  const normalizedAlt = normalizeContactJid(key.remoteJidAlt);
+  const candidates = [
+    normalizedRemote,
+    key.remoteJidAlt,
+    normalizedAlt,
+    ...(getContactAliases?.(normalizedRemote || key.remoteJid) || []),
+    ...(normalizedAlt ? getContactAliases?.(normalizedAlt) || [] : []),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && whatsappToDiscord.has(candidate)) {
+      return candidate;
+    }
   }
   return undefined;
 }
@@ -116,10 +125,12 @@ function createBridgeController({
     const selfJids = getNormalizedSelfJids();
     if (candidates.some((jid) => selfJids.has(jid))) return;
 
-    const existingId = candidates
-      .map((jid) => contactAliasToId.get(jid))
-      .find(Boolean);
-    const canonicalId = existingId || candidates[0];
+    const existingIds = [
+      ...new Set(
+        candidates.map((jid) => contactAliasToId.get(jid)).filter(Boolean)
+      ),
+    ];
+    const canonicalId = existingIds[0] || candidates[0];
     const current = availableContacts.get(canonicalId) || {
       id: canonicalId,
       phoneNumber: null,
@@ -129,6 +140,18 @@ function createBridgeController({
       notify: null,
       chatName: null,
     };
+
+    for (const duplicateId of existingIds.slice(1)) {
+      const duplicate = availableContacts.get(duplicateId);
+      if (!duplicate) continue;
+      current.phoneNumber ||= duplicate.phoneNumber;
+      current.lid ||= duplicate.lid;
+      current.savedName ||= duplicate.savedName;
+      current.verifiedName ||= duplicate.verifiedName;
+      current.notify ||= duplicate.notify;
+      current.chatName ||= duplicate.chatName;
+      availableContacts.delete(duplicateId);
+    }
 
     const nextPhone =
       normalizedPhone ||
@@ -157,6 +180,18 @@ function createBridgeController({
     if (updated.lid) {
       contactAliasToId.set(updated.lid, canonicalId);
     }
+  }
+
+  function getContactAliases(jid) {
+    const normalized = normalizeContactJid(jid);
+    if (!normalized) return [];
+    const canonicalId = contactAliasToId.get(normalized);
+    if (!canonicalId) return [];
+    const record = availableContacts.get(canonicalId);
+    if (!record) return [canonicalId];
+    return [
+      ...new Set([record.id, record.phoneNumber, record.lid].filter(Boolean)),
+    ];
   }
 
   function rememberContacts(contacts) {
@@ -350,6 +385,7 @@ function createBridgeController({
 
   return {
     addMapping,
+    getContactAliases,
     getContacts,
     getControlState,
     getGroups,

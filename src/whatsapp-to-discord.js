@@ -43,10 +43,15 @@ function createWhatsAppMessageHandler({
   messageMap,
   pushNames = new Map(),
   invalidateDiscordSenderContext = () => { },
+  getContactAliases,
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
     const rawChatId = whatsappMessage.key.remoteJid;
-    const chatId = resolveMappedChatId(whatsappToDiscord, whatsappMessage.key);
+    const chatId = resolveMappedChatId(
+      whatsappToDiscord,
+      whatsappMessage.key,
+      getContactAliases
+    );
     const discordChannelId = chatId ? whatsappToDiscord.get(chatId) : undefined;
     if (!discordChannelId) return;
     const webhook = webhooks.get(discordChannelId);
@@ -60,7 +65,11 @@ function createWhatsAppMessageHandler({
       const senderJids = isGroupChat
         ? [whatsappMessage.key.participant, whatsappMessage.key.participantAlt]
         : !whatsappMessage.key.fromMe
-          ? [rawChatId, whatsappMessage.key.remoteJidAlt]
+          ? [
+              rawChatId,
+              whatsappMessage.key.remoteJidAlt,
+              ...(getContactAliases?.(rawChatId) || []),
+            ]
           : [];
       for (const jid of senderJids) {
         if (jid) pushNames.set(jid, whatsappMessage.pushName);
@@ -120,16 +129,32 @@ function createWhatsAppMessageHandler({
     invalidateDiscordSenderContext(chatId);
 
     try {
+      const contactAliases = !isGroupChat
+        ? getContactAliases?.(rawChatId) || []
+        : [];
+      const preferredPnJid = [
+        whatsappMessage.key.remoteJidAlt,
+        rawChatId,
+        chatId,
+        ...contactAliases,
+      ].find((jid) => jid?.endsWith("@s.whatsapp.net"));
       const senderId = isGroupChat
         ? whatsappMessage.key.participantAlt ||
           whatsappMessage.key.participant ||
           chatId
-        : whatsappMessage.key.remoteJidAlt || rawChatId || chatId;
+        : preferredPnJid ||
+          whatsappMessage.key.remoteJidAlt ||
+          rawChatId ||
+          chatId;
+      const aliasPushName = contactAliases
+        .map((jid) => pushNames.get(jid))
+        .find(Boolean);
       const senderName =
         whatsappMessage.pushName ||
         pushNames.get(senderId) ||
         pushNames.get(rawChatId) ||
         pushNames.get(chatId) ||
+        aliasPushName ||
         senderId.split("@")[0] ||
         "Unknown";
       const quotedDiscordMessageId = messageMap.getDiscordMessageId(
