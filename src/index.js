@@ -113,10 +113,11 @@ function applyBridgeConfig({ bridgeMap, webhookUrls, fallbackWebhookUrl }) {
   console.log(
     `Bridge mappings loaded: ${whatsappToDiscord.size} WhatsApp chat(s), ${webhooks.size} Discord channel(s)`
   );
+  return messageActionHandlers?.initializeDiscordPins();
 }
 
 function reloadBridgeMappings() {
-  applyBridgeConfig(getBridgeConfig());
+  return applyBridgeConfig(getBridgeConfig());
 }
 
 function persistBridgeConfig(bridgeMap, webhookUrls) {
@@ -130,11 +131,36 @@ function persistBridgeConfig(bridgeMap, webhookUrls) {
   fs.chmodSync(BRIDGE_CONFIG_PATH, 0o600);
 }
 
-reloadBridgeMappings();
-
 let whatsapp;
 let baileys;
 let messageActionHandlers;
+
+reloadBridgeMappings();
+
+function rememberGroups(groups) {
+  availableGroups.clear();
+  for (const group of Object.values(groups || {})) {
+    availableGroups.set(group.id, {
+      id: group.id,
+      name: group.subject || "Unnamed group",
+      participantCount: group.participants?.length || 0,
+    });
+    rememberWhatsAppPushNames(group.participants);
+  }
+}
+
+async function getGroups() {
+  if (whatsappConnected && whatsapp) {
+    try {
+      rememberGroups(await whatsapp.groupFetchAllParticipating());
+    } catch (error) {
+      console.error("Could not refresh WhatsApp groups:", error);
+    }
+  }
+  return [...availableGroups.values()].sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+}
 
 async function getDiscordChannels() {
   if (!discord.isReady()) return [];
@@ -167,6 +193,68 @@ function getPersistedWebhookUrls() {
     if (webhook.url) urls[channelId] = webhook.url;
   }
   return urls;
+}
+
+async function addMapping({ chatId, channelId }) {
+  if (typeof chatId !== "string" || typeof channelId !== "string") {
+    throw badRequest("A WhatsApp group and Discord channel are required");
+  }
+
+  const [groups, channels] = await Promise.all([
+    getGroups(),
+    getDiscordChannels(),
+  ]);
+  if (!groups.some((group) => group.id === chatId)) {
+    throw badRequest("That WhatsApp group is not available");
+  }
+  if (!channels.some((channel) => channel.id === channelId)) {
+    throw badRequest("That Discord channel is not available");
+  }
+  const existingChat = [...whatsappToDiscord].find(
+    ([mappedChatId, mappedChannelId]) =>
+      mappedChannelId === channelId && mappedChatId !== chatId
+  );
+  if (existingChat) {
+    throw badRequest(
+      "That Discord channel is already connected to another WhatsApp group",
+      409
+    );
+  }
+
+  const bridgeMap = Object.fromEntries(whatsappToDiscord);
+  const webhookUrls = getPersistedWebhookUrls();
+  if (!webhookUrls[channelId]) {
+    const channel = await discord.channels.fetch(channelId);
+    const webhook = await channel.createWebhook({ name: "WhatsApp Bridge" });
+    webhookUrls[channelId] = webhook.url;
+  }
+  bridgeMap[chatId] = channelId;
+
+  persistBridgeConfig(bridgeMap, webhookUrls);
+  await applyBridgeConfig({
+    bridgeMap,
+    webhookUrls,
+    fallbackWebhookUrl: activeBridgeConfig.fallbackWebhookUrl,
+  });
+  console.log(`Bridge mapping added: ${chatId} -> ${channelId}`);
+  return { chatId, channelId };
+}
+
+async function removeMapping(chatId) {
+  if (!whatsappToDiscord.has(chatId)) {
+    throw badRequest("Mapping not found", 404);
+  }
+  const bridgeMap = Object.fromEntries(whatsappToDiscord);
+  delete bridgeMap[chatId];
+  const webhookUrls = getPersistedWebhookUrls();
+  persistBridgeConfig(bridgeMap, webhookUrls);
+  await applyBridgeConfig({
+    bridgeMap,
+    webhookUrls,
+    fallbackWebhookUrl: activeBridgeConfig.fallbackWebhookUrl,
+  });
+  console.log(`Bridge mapping removed: ${chatId}`);
+  return { chatId };
 }
 
 function rememberWhatsAppPushNames(contacts) {
@@ -235,9 +323,9 @@ discord.on("channelPinsUpdate", (channel) =>
   messageActionHandlers?.handleDiscordPinsUpdate(channel)
 );
 
-process.on("SIGHUP", () => {
+process.on("SIGHUP", async () => {
   try {
-    reloadBridgeMappings();
+    await reloadBridgeMappings();
   } catch (error) {
     console.error(
       "Could not reload bridge mappings; keeping the current configuration:",
