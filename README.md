@@ -155,6 +155,9 @@ all Discord users act through the one connected WhatsApp account, and WhatsApp
 allows that account one reaction per message. The latest reaction forwarded
 from Discord therefore replaces the previous one.
 
+Discord polls are forwarded as WhatsApp polls, but votes are not synced. WhatsApp
+votes do not change the Discord poll, and Discord votes do not appear on WhatsApp.
+
 ## Running continuously
 
 When running under the included systemd unit, you can add or remove bridge

@@ -97,6 +97,23 @@ function getEmbedMediaPayload(embed) {
   return { image: { url }, mimetype };
 }
 
+function getPollPayload(poll) {
+  const values = [...poll.answers.values()].map((answer) => {
+    // Custom Discord emoji have an id and cannot be shown in WhatsApp text.
+    const emoji = answer.emoji && !answer.emoji.id ? answer.emoji.name : "";
+    return [emoji, answer.text].filter(Boolean).join(" ") || answer.emoji?.name;
+  });
+
+  return {
+    poll: {
+      name: poll.question.text,
+      values,
+      // 0 lets WhatsApp users pick any number of options.
+      selectableCount: poll.allowMultiselect ? 0 : 1,
+    },
+  };
+}
+
 function getGifLinks(embeds) {
   return embeds
     .filter((embed) => {
@@ -198,6 +215,7 @@ function createDiscordMessageHandler({
       .filter(Boolean);
     if (
       !sourceMessage.content &&
+      !sourceMessage.poll &&
       embedMedia.length === 0 &&
       sourceMessage.attachments.size === 0 &&
       sourceMessage.stickers.size === 0
@@ -255,6 +273,11 @@ function createDiscordMessageHandler({
 
       for (const payload of embedMedia) {
         await sendMessage(chatId, message.id, payload, sendOptions);
+        forwarded = true;
+      }
+
+      if (sourceMessage.poll) {
+        await sendMessage(chatId, message.id, getPollPayload(sourceMessage.poll), sendOptions);
         forwarded = true;
       }
 
@@ -368,3 +391,4 @@ function createDiscordMessageHandler({
 }
 
 module.exports = { createDiscordMessageHandler };
+
