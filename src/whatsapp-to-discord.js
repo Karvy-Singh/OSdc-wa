@@ -29,6 +29,26 @@ function formatContactCard(contact) {
     ...values("EMAIL").map((email) => `Email: ${email}`),
   ].join("\n");
 }
+
+function formatPoll(type, poll) {
+  const isResult = type.startsWith("pollResultSnapshotMessage");
+  const options = (isResult ? poll?.pollVotes : poll?.options) || [];
+  const lines = options
+    .filter((option) => option?.optionName)
+    .map((option) => isResult
+      ? `- ${option.optionName}: ${Number(option.optionVoteCount || 0)}`
+      : `- ${option.optionName}`);
+  const title = isResult ? "Poll results" : "Poll";
+  const choice = !isResult && poll?.selectableOptionsCount === 1
+    ? " (choose one)"
+    : "";
+
+  return [
+    `📊 ${title}${choice}: ${poll?.name || "Untitled"}`,
+    ...(lines.length ? lines : ["Options unavailable"]),
+  ].join("\n");
+} 
+
 function createWhatsAppMessageHandler({
   baileys,
   discord,
@@ -71,6 +91,15 @@ function createWhatsAppMessageHandler({
         message.lottieStickerMessage.message
       );
     }
+
+        // Version 4 polls are wrapped in one more message layer.
+    if (message?.pollCreationMessageV4?.message) {
+      message = baileys.normalizeMessageContent(
+        message.pollCreationMessageV4.message
+      );
+    }
+
+
     if (message?.reactionMessage || message?.encReactionMessage) return;
 
     const type = baileys.getContentType(message);
@@ -94,6 +123,11 @@ function createWhatsAppMessageHandler({
         : Array.isArray(body?.contacts) ? body.contacts : [];
       content = contacts.map(formatContactCard).join("\n\n") || "Contact card unavailable";
     }
+
+    if (/^poll(CreationMessage|ResultSnapshotMessage)/.test(type)) {
+      content = formatPoll(type, body);
+    }
+
     for (const mentionedJid of body?.contextInfo?.mentionedJid || []) {
       const pushName = pushNames.get(mentionedJid);
       if (pushName) {

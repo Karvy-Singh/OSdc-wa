@@ -34,6 +34,7 @@ as the name and about of the repo suggests, but it **works on any discord server
 - Discord custom emoji and non-Lottie stickers converted to WhatsApp stickers
 - Loop prevention for messages and actions created by the bridge
 - Persistent WhatsApp linked-device authentication between restarts
+- WhatsApp polls and shared poll results shown as text on Discord (live votes are not synced)
 
 Few Snippets of how it looks:
 
