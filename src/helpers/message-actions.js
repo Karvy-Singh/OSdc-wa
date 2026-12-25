@@ -1,3 +1,4 @@
+const { isContactJid, resolveMappedChatId } = require("./bridge-control");
 const { whatsappToDiscordMarkdown } = require("./markdown");
 
 const REACTION_SUPPRESSION_MS = 30_000;
@@ -12,6 +13,7 @@ function createMessageActionHandlers({
   messageMap,
   webhooks,
   whatsappToDiscord,
+  getContactAliases,
 }) {
   const suppressedWhatsAppReactions = new Map();
   const forwardedDiscordReactions = new Map();
@@ -125,7 +127,13 @@ function createMessageActionHandlers({
     const { chatId, suppressedWhatsApp } = route;
     const whatsappMessages = messageMap
       .getWhatsAppMessages(discordMessageId)
-      .filter(({ key }) => key.remoteJid === chatId);
+      .filter(
+        ({ key }) =>
+          key.remoteJid === chatId ||
+          key.remoteJidAlt === chatId ||
+          resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ===
+            chatId
+      );
     for (const whatsappMessage of whatsappMessages) {
       if (!isCurrentPinRoute(route)) return;
       const suppressionKey = getPinKey(whatsappMessage.key.id, isPinned);
@@ -179,7 +187,16 @@ function createMessageActionHandlers({
     const pin = content?.pinInChatMessage;
     if (!pin) return false;
 
-    const chatId = pin.key?.remoteJid || whatsappMessage.key.remoteJid;
+    const rawChatId = pin.key?.remoteJid || whatsappMessage.key.remoteJid;
+    const chatId =
+      resolveMappedChatId(
+        whatsappToDiscord,
+        {
+          remoteJid: rawChatId,
+          remoteJidAlt: pin.key?.remoteJidAlt || whatsappMessage.key.remoteJidAlt,
+        },
+        getContactAliases
+      ) || rawChatId;
     const whatsappMessageId = pin.key?.id;
     const isPinned = pin.type === 1;
     if (!chatId || !whatsappMessageId || (!isPinned && pin.type !== 2)) {
@@ -262,10 +279,13 @@ function createMessageActionHandlers({
       const whatsapp = getWhatsApp();
       if (!whatsappMessage || !whatsapp) return;
 
-      const stateKey = getWhatsAppKey(
-        whatsappMessage.key.remoteJid,
-        whatsappMessage.key.id
-      );
+      const chatId =
+        resolveMappedChatId(
+          whatsappToDiscord,
+          whatsappMessage.key,
+          getContactAliases
+        ) || whatsappMessage.key.remoteJid;
+      const stateKey = getWhatsAppKey(chatId, whatsappMessage.key.id);
       const emoji = reaction.emoji.name;
       const previousForwarded = forwardedDiscordReactions.get(stateKey);
       if (isRemoval) {
@@ -282,7 +302,7 @@ function createMessageActionHandlers({
 
       const whatsappText = isRemoval ? "" : emoji;
       suppressWhatsAppReaction(
-        whatsappMessage.key.remoteJid,
+        chatId,
         whatsappMessage.key.id,
         whatsappText
       );
@@ -298,7 +318,7 @@ function createMessageActionHandlers({
           forwardedDiscordReactions.delete(stateKey);
         }
         consumeSuppressedWhatsAppReaction(
-          whatsappMessage.key.remoteJid,
+          chatId,
           whatsappMessage.key.id,
           whatsappText
         );
@@ -309,27 +329,30 @@ function createMessageActionHandlers({
 
   async function handleWhatsAppMessageUpdates(updates) {
     for (const { key, update } of updates) {
+      const chatId =
+        resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ||
+        key.remoteJid;
       const editedContent =
         update.message?.editedMessage?.message ||
         update.message?.protocolMessage?.editedMessage;
       if (editedContent) {
         if (key.fromMe) {
           console.info("Ignoring WhatsApp edit from the linked account", {
-            chatId: key.remoteJid,
+            chatId,
             messageId: key.id,
           });
           continue;
         }
-        if (!key.remoteJid || !key.id) {
+        if (!chatId || !key.id) {
           console.warn("Ignoring WhatsApp edit without a complete message key", {
-            chatId: key.remoteJid,
+            chatId,
             messageId: key.id,
           });
           continue;
         }
 
         const discordMessageId = messageMap.getDiscordMessageId(
-          key.remoteJid,
+          chatId,
           key.id
         );
         const message = baileys.normalizeMessageContent(editedContent);
@@ -346,17 +369,17 @@ function createMessageActionHandlers({
 
         if (!discordMessageId) {
           console.warn("Could not map WhatsApp edit to a Discord message", {
-            chatId: key.remoteJid,
+            chatId,
             messageId: key.id,
           });
         } else if (!content) {
           console.warn("Ignoring WhatsApp edit without text content", {
-            chatId: key.remoteJid,
+            chatId,
             messageId: key.id,
           });
         } else {
           try {
-            const webhook = webhooks.get(whatsappToDiscord.get(key.remoteJid));
+            const webhook = webhooks.get(whatsappToDiscord.get(chatId));
             if (!webhook) throw new Error("No webhook configured for channel");
             await webhook.editMessage(discordMessageId, {
               content,
@@ -365,7 +388,7 @@ function createMessageActionHandlers({
           } catch (webhookError) {
             try {
               const discordMessage = await fetchDiscordMessage(
-                key.remoteJid,
+                chatId,
                 discordMessageId
               );
               if (!discordMessage || discordMessage.webhookId) {
@@ -390,21 +413,21 @@ function createMessageActionHandlers({
 
       if (
         update.messageStubType !== baileys.WAMessageStubType.REVOKE ||
-        !key.remoteJid ||
+        !chatId ||
         !key.id
       ) {
         continue;
       }
 
       const discordMessageId = messageMap.unlinkWhatsAppMessage(
-        key.remoteJid,
+        chatId,
         key.id
       );
       if (!discordMessageId) continue;
 
       try {
         const message = await fetchDiscordMessage(
-          key.remoteJid,
+          chatId,
           discordMessageId
         );
         await message?.delete();
@@ -416,35 +439,42 @@ function createMessageActionHandlers({
 
   async function handleWhatsAppReactions(reactions) {
     for (const { key, reaction } of reactions) {
-      if (!key.remoteJid || !key.id) continue;
+      const chatId =
+        resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ||
+        key.remoteJid;
+      if (!chatId || !key.id) continue;
 
       const text = reaction.text || "";
       if (
         reaction.key?.fromMe &&
-        consumeSuppressedWhatsAppReaction(key.remoteJid, key.id, text)
+        consumeSuppressedWhatsAppReaction(chatId, key.id, text)
       ) {
         continue;
       }
 
       const discordMessageId = messageMap.getDiscordMessageId(
-        key.remoteJid,
+        chatId,
         key.id
       );
       if (!discordMessageId) continue;
 
-      const stateKey = getWhatsAppKey(key.remoteJid, key.id);
+      const stateKey = getWhatsAppKey(chatId, key.id);
       const reactionsBySender = whatsappReactions.get(stateKey) || new Map();
+      const rawSenderId = isContactJid(reaction.key?.remoteJid)
+        ? reaction.key?.remoteJidAlt || reaction.key?.remoteJid
+        : reaction.key?.participantAlt ||
+          reaction.key?.participant ||
+          reaction.key?.remoteJidAlt ||
+          reaction.key?.remoteJid;
       const senderId =
-        reaction.key?.participantAlt ||
-        reaction.key?.participant ||
-        reaction.key?.remoteJidAlt ||
-        reaction.key?.remoteJid ||
+        (isContactJid(rawSenderId) && getContactAliases?.(rawSenderId)?.[0]) ||
+        rawSenderId ||
         "unknown";
       const previousText = reactionsBySender.get(senderId);
 
       try {
         const message = await fetchDiscordMessage(
-          key.remoteJid,
+          chatId,
           discordMessageId
         );
         if (!message) continue;

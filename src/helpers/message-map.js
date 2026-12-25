@@ -9,38 +9,42 @@ function createMessageMap() {
   }
 
   function unlinkDiscordMessage(discordMessageId) {
-    const whatsappMessages = discordToWhatsApp.get(discordMessageId) || [];
+    const whatsappMessages = discordToWhatsApp.get(discordMessageId);
+    if (!whatsappMessages) return [];
     discordToWhatsApp.delete(discordMessageId);
 
-    for (const whatsappMessage of whatsappMessages) {
-      const whatsappKey = getWhatsAppKey(
-        whatsappMessage.key.remoteJid,
-        whatsappMessage.key.id
-      );
+    for (const [whatsappKey, whatsappMessage] of whatsappMessages) {
       if (whatsappToDiscord.get(whatsappKey) === discordMessageId) {
         whatsappToDiscord.delete(whatsappKey);
       }
+      const chatIds = [
+        whatsappMessage.key.remoteJid,
+        whatsappMessage.key.remoteJidAlt,
+      ].filter(Boolean);
+      for (const chatId of chatIds) {
+        const aliasKey = getWhatsAppKey(chatId, whatsappMessage.key.id);
+        if (whatsappToDiscord.get(aliasKey) === discordMessageId) {
+          whatsappToDiscord.delete(aliasKey);
+        }
+      }
     }
 
-    return whatsappMessages;
+    return [...whatsappMessages.values()];
   }
 
   return {
     getWhatsAppMessage(discordMessageId) {
-      return discordToWhatsApp.get(discordMessageId)?.[0];
+      return discordToWhatsApp.get(discordMessageId)?.values().next().value;
     },
 
     getWhatsAppMessages(discordMessageId) {
-      return [...(discordToWhatsApp.get(discordMessageId) || [])];
+      return [...(discordToWhatsApp.get(discordMessageId)?.values() || [])];
     },
 
     getWhatsAppMessageById(chatId, whatsappMessageId) {
-      const discordMessageId = whatsappToDiscord.get(
-        getWhatsAppKey(chatId, whatsappMessageId)
-      );
-      return discordToWhatsApp
-        .get(discordMessageId)
-        ?.find(({ key }) => key.id === whatsappMessageId);
+      const whatsappKey = getWhatsAppKey(chatId, whatsappMessageId);
+      const discordMessageId = whatsappToDiscord.get(whatsappKey);
+      return discordToWhatsApp.get(discordMessageId)?.get(whatsappKey);
     },
 
     getDiscordMessageId(chatId, whatsappMessageId) {
@@ -52,7 +56,7 @@ function createMessageMap() {
     link(discordMessageId, chatId, whatsappMessage) {
       let whatsappMessages = discordToWhatsApp.get(discordMessageId);
       if (!whatsappMessages) {
-        whatsappMessages = [];
+        whatsappMessages = new Map();
         discordToWhatsApp.set(discordMessageId, whatsappMessages);
       }
 
@@ -63,22 +67,14 @@ function createMessageMap() {
         previousDiscordMessageId !== discordMessageId
       ) {
         const previousMessages = discordToWhatsApp.get(previousDiscordMessageId);
-        const remainingMessages = previousMessages?.filter(
-          ({ key }) => getWhatsAppKey(key.remoteJid, key.id) !== whatsappKey
-        );
-        if (remainingMessages?.length) {
-          discordToWhatsApp.set(previousDiscordMessageId, remainingMessages);
-        } else {
+        previousMessages?.delete(whatsappKey);
+        if (previousMessages && previousMessages.size === 0) {
           discordToWhatsApp.delete(previousDiscordMessageId);
         }
       }
 
-      if (
-        !whatsappMessages.some(
-          ({ key }) => getWhatsAppKey(key.remoteJid, key.id) === whatsappKey
-        )
-      ) {
-        whatsappMessages.push(whatsappMessage);
+      if (!whatsappMessages.has(whatsappKey)) {
+        whatsappMessages.set(whatsappKey, whatsappMessage);
       }
       whatsappToDiscord.set(whatsappKey, discordMessageId);
 
