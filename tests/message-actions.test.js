@@ -298,6 +298,47 @@ test("retry a failed edit but don't recreate a deleted Discord message", async (
   assert.equal(messageMap.getDiscordMessageId("chat-a", "wa-1"), undefined);
 });
 
+const revoke = { key: waMessage().key, update: { messageStubType: 1 } };
+const deletions = {
+  "on Discord": ({ handlers }) =>
+    handlers.handleDiscordMessageDelete({ id: "discord-1", guildId: "guild-a" }),
+  "on WhatsApp": ({ handlers }) => handlers.handleWhatsAppMessageUpdates([revoke]),
+  "on both sides": ({ channel, handlers }) => {
+    channel.messages.fetch = async () => {
+      throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+    };
+    return handlers.handleWhatsAppMessageUpdates([revoke]);
+  },
+};
+for (const [where, remove] of Object.entries(deletions)) {
+  test(`a replay doesn't bring back a message deleted ${where}`, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+    const file = path.join(dir, "links.sqlite");
+    let map = createMessageMap(file);
+    t.after(() => {
+      map.close();
+      fs.rmSync(dir, { force: true, recursive: true });
+    });
+    const original = { ...waMessage(), messageTimestamp: 1, message: { conversation: "hello" } };
+    const replay = async ({ forward, handlers, webhook }) => {
+      const send = t.mock.method(webhook, "send");
+      await handlers.handleWhatsAppMessageUpdates([edit({ conversation: "edited" }, 2)], forward);
+      await forward(original);
+      assert.equal(send.mock.callCount(), 0);
+    };
+
+    const bridge = createHarness(map);
+    await bridge.forward(original);
+    await remove(bridge);
+    assert.equal(map.getDiscordMessageId("chat-a", "wa-1"), undefined);
+    await replay(bridge);
+
+    map.close();
+    map = createMessageMap(file);
+    await replay(createHarness(map));
+  });
+}
+
 test("ignores the WhatsApp echo of a Discord edit", async () => {
   const { edited, handlers, messageMap, webhookEdits } = createHarness();
   messageMap.link("discord-1", "chat-a", waMessage());

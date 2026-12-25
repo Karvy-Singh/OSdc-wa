@@ -185,7 +185,7 @@ function createWhatsAppMessageHandler({
       }
     }
 
-    if (messageMap.getDiscordMessageId(chatId, whatsappMessage.key.id)) return;
+    if (messageMap.wasForwarded(chatId, whatsappMessage.key.id)) return;
     if (whatsappMessage.key.fromMe) {
       invalidateDiscordSenderContext(chatId);
       return;

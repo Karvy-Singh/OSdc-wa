@@ -103,6 +103,20 @@ test("a corrupt row does not hide later links or undo deletions on restart", (t)
   map.close();
 });
 
+test("a restored link stays with the mapped contact when the message came from its LID", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+  const file = path.join(dir, "links.sqlite");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let map = createMessageMap(file);
+  map.link("discord-1", "123@s.whatsapp.net", whatsappMessage("456@lid", "wa-1"));
+  map.close();
+
+  map = createMessageMap(file);
+  assert.equal(map.getDiscordMessageId("123@s.whatsapp.net", "wa-1"), "discord-1");
+  assert.equal(map.getWhatsAppMessage("discord-1").key.remoteJid, "456@lid");
+  map.close();
+});
+
 test("evicts the oldest Discord message after 10,000 entries", () => {
   const map = createMessageMap();
   for (let index = 0; index <= 10_000; index += 1) {
@@ -115,5 +129,6 @@ test("evicts the oldest Discord message after 10,000 entries", () => {
 
   assert.equal(map.getWhatsAppMessage("discord-0"), undefined);
   assert.equal(map.getDiscordMessageId("chat-a", "wa-0"), undefined);
+  assert.equal(map.wasForwarded("chat-a", "wa-0"), false);
   assert.equal(map.getDiscordMessageId("chat-a", "wa-10000"), "discord-10000");
 });

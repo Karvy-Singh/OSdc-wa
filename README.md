@@ -174,6 +174,9 @@ the session itself (owner-only `0600` on Unix, private directory on Windows).
 The bridge falls back to memory if it cannot open the store. Restored links
 do not include the message body needed for WhatsApp quote previews.
 
+A deleted message keeps only its ID, so WhatsApp sending it or an old edit
+again does not bring it back.
+
 ## Limitations
 
 Discord custom emoji reactions cannot be represented by WhatsApp. In addition,
