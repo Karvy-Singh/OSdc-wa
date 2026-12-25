@@ -449,18 +449,16 @@ test("forwards Discord pin and unpin changes to every linked WhatsApp message", 
   ]);
 });
 
+function pinMessage(type, fromMe = false) {
+  return {
+    key: { remoteJid: "chat-a", id: `pin-${type}`, fromMe },
+    message: { pinInChatMessage: { key: waMessage().key, type } },
+  };
+}
+
 test("forwards WhatsApp pin and unpin messages to Discord", async () => {
   const { handlers, messageMap, pinned, unpinned } = createHarness();
   messageMap.link("discord-1", "chat-a", waMessage());
-  const pinMessage = (type) => ({
-    key: { remoteJid: "chat-a", id: `pin-${type}`, fromMe: false },
-    message: {
-      pinInChatMessage: {
-        key: { remoteJid: "chat-a", id: "wa-1" },
-        type,
-      },
-    },
-  });
 
   assert.equal(await handlers.handleWhatsAppPin(pinMessage(1)), true);
   assert.equal(await handlers.handleWhatsAppPin(pinMessage(2)), true);
@@ -469,20 +467,52 @@ test("forwards WhatsApp pin and unpin messages to Discord", async () => {
   assert.deepEqual(unpinned, ["Mirrored WhatsApp unpin"]);
 });
 
+test("overlapping reloads finish one pin snapshot before mirroring a pin", async (t) => {
+  const { channel, discordMessage, handlers, messageMap } = createHarness();
+  messageMap.link("discord-1", "chat-a", waMessage());
+  const calls = [];
+  t.mock.method(channel.messages, "fetchPinned", async () => {
+    await new Promise(setImmediate);
+    calls.push("snapshot");
+    return new Map();
+  });
+  t.mock.method(discordMessage, "pin", async () => calls.push("pin"));
+
+  await Promise.all([
+    handlers.initializeDiscordPins(),
+    handlers.initializeDiscordPins(),
+    handlers.handleWhatsAppPin(pinMessage(1)),
+  ]);
+  assert.deepEqual(calls, ["snapshot", "pin"]);
+});
+
+test("reloading preserves pending changes and suppresses both echoes", async (t) => {
+  const { channel, handlers, messageMap, pinned, pinnedIds, sent } = createHarness();
+  const fetchPins = t.mock.method(channel.messages, "fetchPinned");
+  await handlers.initializeDiscordPins();
+  messageMap.link("discord-1", "chat-a", waMessage());
+  pinnedIds.add("discord-1");
+  await handlers.initializeDiscordPins();
+  assert.equal(fetchPins.mock.callCount(), 1);
+
+  await handlers.handleDiscordPinsUpdate(channel);
+  await handlers.initializeDiscordPins();
+  await handlers.handleWhatsAppPin(pinMessage(1, true));
+  assert.deepEqual(pinned, []);
+
+  await handlers.handleWhatsAppPin(pinMessage(2));
+  await handlers.initializeDiscordPins();
+  pinnedIds.clear();
+  await handlers.handleDiscordPinsUpdate(channel);
+  assert.equal(sent.length, 1);
+});
+
 test("suppresses the Discord echo of a forwarded WhatsApp pin", async () => {
   const { channel, handlers, messageMap, pinnedIds, sent } = createHarness();
   messageMap.link("discord-1", "chat-a", waMessage());
   await handlers.initializeDiscordPins();
 
-  await handlers.handleWhatsAppPin({
-    key: { remoteJid: "chat-a", id: "pin-1", fromMe: false },
-    message: {
-      pinInChatMessage: {
-        key: { remoteJid: "chat-a", id: "wa-1" },
-        type: 1,
-      },
-    },
-  });
+  await handlers.handleWhatsAppPin(pinMessage(1));
   pinnedIds.add("discord-1");
   await handlers.handleDiscordPinsUpdate(channel);
 
@@ -502,15 +532,7 @@ test("suppresses the WhatsApp echo of a forwarded Discord pin", async () => {
   pinnedIds.add("discord-1");
   await handlers.handleDiscordPinsUpdate(channel);
 
-  await handlers.handleWhatsAppPin({
-    key: { remoteJid: "chat-a", id: "pin-echo", fromMe: true },
-    message: {
-      pinInChatMessage: {
-        key: { remoteJid: "chat-a", id: "wa-1" },
-        type: 1,
-      },
-    },
-  });
+  await handlers.handleWhatsAppPin(pinMessage(1, true));
 
   assert.deepEqual(pinned, []);
 });

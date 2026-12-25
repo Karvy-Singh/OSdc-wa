@@ -21,10 +21,10 @@ function openMessageStore(file, restore) {
     for (const { id, outputs } of db.prepare("SELECT * FROM links ORDER BY rowid").all()) {
       try {
         const row = outputs instanceof Uint8Array && deserialize(outputs);
-        if (!Array.isArray(row) || row.some((item) => !item?.key?.remoteJid || !item.key.id)) {
+        if (!Array.isArray(row) || row.some(([, item]) => !item?.key?.remoteJid || !item.key.id)) {
           throw new Error("Invalid message link");
         }
-        for (const item of row) restore(id, item.key.remoteJid, { ...item, restored: true });
+        for (const [key, item] of row) restore(id, key, { ...item, restored: true });
       } catch {
         console.warn("Skipping a damaged message link");
       }
@@ -33,21 +33,22 @@ function openMessageStore(file, restore) {
       close: () => db.close(),
       save(id, messages) {
         try {
-          if (!messages?.length) return remove.run(id);
+          if (!messages?.size) return remove.run(id);
           // Baileys needs the original message secret for later encrypted edits.
-          const outputs = messages.map(({ key, bridge, message, missing }) => {
-            const { remoteJid, id, fromMe, participant } = key;
+          const outputs = [...messages].map(([mapKey, { key, bridge, message, missing }]) => {
+            const { remoteJid, remoteJidAlt, id, fromMe, participant } = key;
             const messageSecret = !bridge?.part && message?.messageContextInfo?.messageSecret;
-            return {
+            return [mapKey, {
               key: {
                 remoteJid, id,
+                ...(remoteJidAlt && { remoteJidAlt }),
                 ...(fromMe != null && { fromMe }),
                 ...(participant && { participant }),
               },
               bridge,
               missing,
               message: messageSecret ? { messageContextInfo: { messageSecret } } : undefined,
-            };
+            }];
           });
           put.run(id, serialize(outputs));
         } catch (error) {

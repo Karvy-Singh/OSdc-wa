@@ -1,3 +1,8 @@
+const {
+  isContactJid,
+  isGroupJid,
+  resolveMappedChatId,
+} = require("./helpers/bridge-control");
 const { renderLottieGif } = require("./helpers/lottie");
 const { fingerprint } = require("./helpers/message-map");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -146,19 +151,35 @@ function createWhatsAppMessageHandler({
   whatsappToDiscord,
   messageMap,
   pushNames = new Map(),
-  invalidateDiscordSenderContext,
+  invalidateDiscordSenderContext = () => { },
+  getContactAliases,
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
-    const chatId = whatsappMessage.key.remoteJid;
-    const discordChannelId = whatsappToDiscord.get(chatId);
+    const rawChatId = whatsappMessage.key.remoteJid;
+    const chatId = resolveMappedChatId(
+      whatsappToDiscord,
+      whatsappMessage.key,
+      getContactAliases
+    );
+    const discordChannelId = chatId ? whatsappToDiscord.get(chatId) : undefined;
     if (!discordChannelId) return;
     const webhook = webhooks.get(discordChannelId);
     if (!webhook) return;
 
+    const isGroupChat =
+      isGroupJid(rawChatId) ||
+      (!isContactJid(rawChatId) && Boolean(whatsappMessage.key.participant));
+
     if (whatsappMessage.pushName) {
-      const senderJids = whatsappMessage.key.participant
+      const senderJids = isGroupChat
         ? [whatsappMessage.key.participant, whatsappMessage.key.participantAlt]
-        : [chatId, whatsappMessage.key.remoteJidAlt];
+        : !whatsappMessage.key.fromMe
+          ? [
+              rawChatId,
+              whatsappMessage.key.remoteJidAlt,
+              ...(getContactAliases?.(rawChatId) || []),
+            ]
+          : [];
       for (const jid of senderJids) {
         if (jid) pushNames.set(jid, whatsappMessage.pushName);
       }
@@ -166,23 +187,44 @@ function createWhatsAppMessageHandler({
 
     if (messageMap.getDiscordMessageId(chatId, whatsappMessage.key.id)) return;
     if (whatsappMessage.key.fromMe) {
-      invalidateDiscordSenderContext?.(chatId);
+      invalidateDiscordSenderContext(chatId);
       return;
     }
 
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
     if (!source) return;
     const { content, body } = source;
-    invalidateDiscordSenderContext?.(chatId);
+    invalidateDiscordSenderContext(chatId);
 
     try {
-      const senderId =
-        whatsappMessage.key.participantAlt ||
-        whatsappMessage.key.participant ||
-        whatsappMessage.key.remoteJidAlt ||
-        chatId;
+      const contactAliases = !isGroupChat
+        ? getContactAliases?.(rawChatId) || []
+        : [];
+      const preferredPnJid = [
+        whatsappMessage.key.remoteJidAlt,
+        rawChatId,
+        chatId,
+        ...contactAliases,
+      ].find((jid) => jid?.endsWith("@s.whatsapp.net"));
+      const senderId = isGroupChat
+        ? whatsappMessage.key.participantAlt ||
+          whatsappMessage.key.participant ||
+          chatId
+        : preferredPnJid ||
+          whatsappMessage.key.remoteJidAlt ||
+          rawChatId ||
+          chatId;
+      const aliasPushName = contactAliases
+        .map((jid) => pushNames.get(jid))
+        .find(Boolean);
       const senderName =
-        whatsappMessage.pushName || senderId.split("@")[0] || "Unknown";
+        whatsappMessage.pushName ||
+        pushNames.get(senderId) ||
+        pushNames.get(rawChatId) ||
+        pushNames.get(chatId) ||
+        aliasPushName ||
+        senderId.split("@")[0] ||
+        "Unknown";
       const quotedDiscordMessageId = messageMap.getDiscordMessageId(
         chatId,
         body?.contextInfo?.stanzaId
