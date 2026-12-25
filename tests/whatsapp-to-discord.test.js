@@ -178,7 +178,7 @@ test("sends mapped replies through the channel with an embed and reply reference
 });
 
 test("downloads media and preserves its filename and MIME type", async () => {
-  const { downloads, handler, webhookCalls } = createHarness();
+  const { downloads, handler, links, webhookCalls } = createHarness();
   const incoming = whatsappMessage({
     documentMessage: {
       caption: "document caption",
@@ -197,6 +197,7 @@ test("downloads media and preserves its filename and MIME type", async () => {
     contentType: "application/pdf",
     name: "report.pdf",
   }]);
+  assert.equal(Buffer.from(links[0][2]._bridgeMediaHash, "base64").length, 32);
 });
 
 test("forwards images using the media URL host", async () => {

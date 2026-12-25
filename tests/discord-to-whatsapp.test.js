@@ -117,8 +117,8 @@ test("forwards text with sender grouping and records each sent message", async (
     ["discord-2", "chat-a"],
     ["discord-3", "chat-a"],
   ]);
-  assert.equal(links[0].length, 3);
-  assert.equal(links[1].length, 3);
+  assert.equal(links[0][3], "text");
+  assert.equal(links[1][3], "text");
 });
 
 test("converts Discord Markdown before forwarding text", async () => {
@@ -157,6 +157,88 @@ test("forwards Discord edits to the mapped WhatsApp message", async () => {
     },
     options: undefined,
   }]);
+});
+
+test("reconciles Discord attachment additions and removals without duplicate sends", async () => {
+  const { createMessageMap } = require("../src/helpers/message-map");
+  const messageMap = createMessageMap();
+  const { calls, handler } = createHarness({ messageMap });
+  const firstAttachment = {
+    id: "attachment-1",
+    url: "https://example.test/first.png",
+    contentType: "image/png",
+    name: "first.png",
+  };
+  const original = discordMessage({
+    attachments: new Map([[firstAttachment.id, firstAttachment]]),
+  });
+  await handler(original);
+
+  const secondAttachment = {
+    id: "attachment-2",
+    url: "https://example.test/second.png",
+    contentType: "image/png",
+    name: "second.png",
+  };
+  const edited = {
+    ...original,
+    content: "updated caption",
+    cleanContent: "updated caption",
+    attachments: new Map([[secondAttachment.id, secondAttachment]]),
+  };
+  await handler.handleUpdate(original, edited);
+  await handler.handleUpdate(edited, edited);
+
+  assert.deepEqual(calls.map(({ payload }) => payload), [
+    { text: "_*Alice*_\nhello" },
+    { image: { url: firstAttachment.url }, mimetype: "image/png" },
+    { text: "_*Alice*_\nupdated caption", edit: { remoteJid: "chat-a", id: "sent-1" } },
+    { delete: { remoteJid: "chat-a", id: "sent-2" } },
+    { image: { url: secondAttachment.url }, mimetype: "image/png" },
+  ]);
+  assert.equal(
+    messageMap.getWhatsAppMessageBySource("discord-1", "attachment:attachment-2")
+      ?.key.id,
+    "sent-5"
+  );
+});
+
+test("ignores stale and repeated Discord edit events", async () => {
+  const { createMessageMap } = require("../src/helpers/message-map");
+  const messageMap = createMessageMap();
+  const { calls, handler } = createHarness({ messageMap });
+  const original = discordMessage();
+  await handler(original);
+
+  const latest = {
+    ...original,
+    cleanContent: "latest",
+    content: "latest",
+    editedTimestamp: 200,
+  };
+  await handler.handleUpdate(original, latest);
+  await handler.handleUpdate(original, latest);
+  await handler.handleUpdate(latest, {
+    ...latest,
+    cleanContent: "stale",
+    content: "stale",
+    editedTimestamp: 100,
+  });
+
+  assert.deepEqual(calls.map(({ payload }) => payload), [
+    { text: "_*Alice*_\nhello" },
+    { text: "_*Alice*_\nlatest", edit: { remoteJid: "chat-a", id: "sent-1" } },
+  ]);
+});
+
+test("ignores Discord updates when the mapped WhatsApp destination is missing", async () => {
+  const { calls, handler } = createHarness({
+    messageMap: { getWhatsAppMessage: () => undefined },
+  });
+  await assert.doesNotReject(() =>
+    handler.handleUpdate(null, discordMessage({ content: "edited" }))
+  );
+  assert.deepEqual(calls, []);
 });
 
 const lateGifLink = "https://media.discordapp.net/attachments/1/2/hush.gif";

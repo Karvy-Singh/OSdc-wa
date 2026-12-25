@@ -1,5 +1,14 @@
+const crypto = require("node:crypto");
 const { whatsappToDiscordMarkdown } = require("./markdown");
 
+const MEDIA_TYPES = new Set([
+  "audioMessage",
+  "documentMessage",
+  "imageMessage",
+  "ptvMessage",
+  "stickerMessage",
+  "videoMessage",
+]);
 const REACTION_SUPPRESSION_MS = 30_000;
 const PIN_SUPPRESSION_MS = 30_000;
 const WHATSAPP_PIN_DURATION_SECONDS = 2_592_000;
@@ -16,6 +25,7 @@ function createMessageActionHandlers({
   const suppressedWhatsAppReactions = new Map();
   const forwardedDiscordReactions = new Map();
   const whatsappReactions = new Map();
+  let whatsappUpdateQueue = Promise.resolve();
   let pinRoutes = buildPinRoutes();
 
   function buildPinRoutes(previous) {
@@ -307,7 +317,7 @@ function createMessageActionHandlers({
     };
   }
 
-  async function handleWhatsAppMessageUpdates(updates) {
+  async function processWhatsAppMessageUpdates(updates) {
     for (const { key, update } of updates) {
       const editedContent =
         update.message?.editedMessage?.message ||
@@ -327,6 +337,20 @@ function createMessageActionHandlers({
           });
           continue;
         }
+
+        const timestampValue =
+          update.message?.protocolMessage?.timestampMs ??
+          update.message?.editedMessage?.timestampMs ??
+          editedContent?.messageContextInfo?.messageTimestamp;
+        const editedTimestamp = Number(
+          timestampValue?.toNumber?.() ?? timestampValue
+        );
+        if (
+          Number.isFinite(editedTimestamp) &&
+          editedTimestamp > 0 &&
+          editedTimestamp <
+            (messageMap.getWhatsAppMessageRevision?.(key.remoteJid, key.id) || 0)
+        ) continue;
 
         const discordMessageId = messageMap.getDiscordMessageId(
           key.remoteJid,
@@ -350,27 +374,101 @@ function createMessageActionHandlers({
             messageId: key.id,
           });
         } else if (!content) {
-          console.warn("Ignoring WhatsApp edit without text content", {
-            chatId: key.remoteJid,
-            messageId: key.id,
-          });
-        } else {
-          try {
-            const webhook = webhooks.get(whatsappToDiscord.get(key.remoteJid));
-            if (!webhook) throw new Error("No webhook configured for channel");
-            await webhook.editMessage(discordMessageId, {
-              content,
-              allowedMentions: { parse: [] },
+          if (!MEDIA_TYPES.has(type)) {
+            console.warn("Ignoring WhatsApp edit without text or media content", {
+              chatId: key.remoteJid,
+              messageId: key.id,
             });
-          } catch (webhookError) {
+            continue;
+          }
+        }
+
+        if (discordMessageId) {
+          try {
+            let discordMessage;
             try {
-              const discordMessage = await fetchDiscordMessage(
+              discordMessage = await fetchDiscordMessage(
                 key.remoteJid,
                 discordMessageId
               );
-              if (!discordMessage || discordMessage.webhookId) {
-                throw webhookError;
-              }
+            } catch (error) {
+              if (Number(error.code) !== 10008) throw error;
+            }
+            if (!discordMessage) {
+              messageMap.unlinkWhatsAppMessage(key.remoteJid, key.id);
+              console.warn("Could not edit missing Discord destination message", {
+                chatId: key.remoteJid,
+                messageId: key.id,
+                discordMessageId,
+              });
+              continue;
+            }
+
+            const original = messageMap.getWhatsAppMessageById(
+              key.remoteJid, key.id
+            );
+            const originalMessage = baileys.normalizeMessageContent(original?.message);
+            const originalType = baileys.getContentType(originalMessage);
+            const originalBody = originalMessage?.[originalType];
+            const hasMedia = MEDIA_TYPES.has(type);
+            const originalHasMedia = MEDIA_TYPES.has(originalType);
+            const files = [];
+            let replacedFileName;
+            let mediaHash;
+            let editedForMapping = editedContent;
+            const bodyMediaHash = body?.fileSha256?.toString("base64");
+            const originalMediaHash =
+              originalBody?.fileSha256?.toString("base64") ||
+              originalBody?._bridgeMediaHash ||
+              original?._bridgeMediaHash;
+            let sameMedia = hasMedia && originalHasMedia &&
+              bodyMediaHash &&
+              originalMediaHash === bodyMediaHash;
+            let media;
+            if (hasMedia && !sameMedia) {
+              media = await baileys.downloadMediaMessage(
+                { key, message: editedContent },
+                "buffer"
+              );
+              mediaHash = crypto.createHash("sha256").update(media).digest("base64");
+              sameMedia = hasMedia && originalHasMedia &&
+                originalBody?._bridgeMediaHash === mediaHash;
+            }
+            if (hasMedia && !sameMedia) {
+              const mimeType = body.mimetype?.split(";")[0] ||
+                "application/octet-stream";
+              const extension = mimeType.split("/")[1] || "bin";
+              replacedFileName =
+                originalBody?.fileName ||
+                `whatsapp-${key.id}.${originalBody?.mimetype?.split("/")[1] || extension}`;
+              files.push({
+                attachment: media,
+                contentType: mimeType,
+                name: body.fileName || `whatsapp-${key.id}.${extension}`,
+              });
+            }
+            if (hasMedia && mediaHash) {
+              editedForMapping = {
+                ...editedContent,
+                [type]: { ...body, _bridgeMediaHash: mediaHash },
+              };
+            }
+
+            const attachments = hasMedia
+              ? [...(discordMessage.attachments?.values() || [])]
+                .filter(({ name }) => !replacedFileName || name !== replacedFileName)
+                .map(({ id, name, description }) => ({ id, filename: name, description }))
+              : [];
+            const editPayload = {
+              content,
+              files,
+              attachments,
+              allowedMentions: { parse: [] },
+            };
+            const webhook = webhooks.get(whatsappToDiscord.get(key.remoteJid));
+            if (webhook && discordMessage.webhookId) {
+              await webhook.editMessage(discordMessageId, editPayload);
+            } else {
               await discordMessage.edit({
                 embeds: [{
                   color: 0x25d366,
@@ -379,8 +477,32 @@ function createMessageActionHandlers({
                   footer: { text: "Reply from WhatsApp" },
                   timestamp: discordMessage.embeds[0]?.timestamp,
                 }],
+                files,
+                attachments,
+                allowedMentions: { parse: [] },
               });
-            } catch (error) {
+            }
+            if (original) {
+              messageMap.link(discordMessageId, key.remoteJid, {
+                ...original,
+                  message: editedForMapping,
+                  ...(mediaHash ? { _bridgeMediaHash: mediaHash } : {}),
+              });
+            }
+            if (Number.isFinite(editedTimestamp) && editedTimestamp > 0) {
+              messageMap.setWhatsAppMessageRevision?.(
+                  key.remoteJid, key.id, editedTimestamp
+              );
+            }
+          } catch (error) {
+            if (Number(error.code) === 10008) {
+              messageMap.unlinkWhatsAppMessage(key.remoteJid, key.id);
+              console.warn("Could not edit deleted Discord destination message", {
+                chatId: key.remoteJid,
+                messageId: key.id,
+                discordMessageId,
+              });
+            } else {
               console.error("WhatsApp -> Discord edit failed:", error);
             }
           }
@@ -412,6 +534,14 @@ function createMessageActionHandlers({
         console.error("WhatsApp -> Discord delete failed:", error);
       }
     }
+  }
+
+  function handleWhatsAppMessageUpdates(updates) {
+    const current = whatsappUpdateQueue.then(() =>
+      processWhatsAppMessageUpdates(updates)
+    );
+    whatsappUpdateQueue = current.catch(() => {});
+    return current;
   }
 
   async function handleWhatsAppReactions(reactions) {
