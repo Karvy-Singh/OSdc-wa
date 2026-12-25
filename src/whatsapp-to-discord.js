@@ -234,7 +234,13 @@ function createWhatsAppMessageHandler({
         sentMessage.id,
         chatId,
         forwardedMediaHash
-          ? { ...whatsappMessage, _bridgeMediaHash: forwardedMediaHash }
+          ? {
+            ...whatsappMessage,
+            _bridgeMediaHash: forwardedMediaHash,
+            ...(sentMessage.attachments?.values().next().value?.id
+              ? { _bridgeDiscordAttachmentId: sentMessage.attachments.values().next().value.id }
+              : {}),
+          }
           : whatsappMessage
       );
     } catch (error) {

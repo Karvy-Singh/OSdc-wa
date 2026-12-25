@@ -412,8 +412,15 @@ function createMessageActionHandlers({
             const originalBody = originalMessage?.[originalType];
             const hasMedia = MEDIA_TYPES.has(type);
             const originalHasMedia = MEDIA_TYPES.has(originalType);
+            const originalContent = whatsappToDiscordMarkdown(
+              originalMessage?.conversation ||
+              originalBody?.text ||
+              originalBody?.caption ||
+              originalBody?.selectedDisplayText ||
+              originalBody?.title ||
+              ""
+            );
             const files = [];
-            let replacedFileName;
             let mediaHash;
             let editedForMapping = editedContent;
             const bodyMediaHash = body?.fileSha256?.toString("base64");
@@ -438,9 +445,6 @@ function createMessageActionHandlers({
               const mimeType = body.mimetype?.split(";")[0] ||
                 "application/octet-stream";
               const extension = mimeType.split("/")[1] || "bin";
-              replacedFileName =
-                originalBody?.fileName ||
-                `whatsapp-${key.id}.${originalBody?.mimetype?.split("/")[1] || extension}`;
               files.push({
                 attachment: media,
                 contentType: mimeType,
@@ -453,12 +457,48 @@ function createMessageActionHandlers({
                 [type]: { ...body, _bridgeMediaHash: mediaHash },
               };
             }
+            if (
+              original &&
+              content === originalContent &&
+              (sameMedia || (!hasMedia && !originalHasMedia))
+            ) {
+              if (Number.isFinite(editedTimestamp) && editedTimestamp > 0) {
+                messageMap.setWhatsAppMessageRevision?.(
+                  key.remoteJid, key.id, editedTimestamp
+                );
+              }
+              continue;
+            }
 
-            const attachments = hasMedia
-              ? [...(discordMessage.attachments?.values() || [])]
-                .filter(({ name }) => !replacedFileName || name !== replacedFileName)
-                .map(({ id, name, description }) => ({ id, filename: name, description }))
-              : [];
+            const currentAttachments = [
+              ...(discordMessage.attachments?.values() || []),
+            ];
+            let replacedAttachmentId = original?._bridgeDiscordAttachmentId;
+            const replacingMedia = originalHasMedia && (!hasMedia || !sameMedia);
+            if (replacingMedia && !replacedAttachmentId) {
+              const originalFileName = originalBody?.fileName;
+              const matchingAttachments = currentAttachments.filter(({ name }) =>
+                originalFileName
+                  ? name === originalFileName
+                  : String(name || "").startsWith(`whatsapp-${key.id}.`)
+              );
+              if (matchingAttachments.length === 1) {
+                replacedAttachmentId = matchingAttachments[0].id;
+              } else if (matchingAttachments.length > 1) {
+                console.warn("Could not identify the original Discord attachment uniquely", {
+                  discordMessageId,
+                  fileName: originalFileName,
+                });
+              }
+            }
+            const attachments = currentAttachments
+              .filter(({ id }) =>
+                !replacingMedia || !replacedAttachmentId || id !== replacedAttachmentId
+              )
+              .map(({ id, name, description }) => ({ id, filename: name, description }));
+            const previousAttachmentIds = new Set(
+              currentAttachments.map(({ id }) => id)
+            );
             const editPayload = {
               content,
               files,
@@ -466,10 +506,13 @@ function createMessageActionHandlers({
               allowedMentions: { parse: [] },
             };
             const webhook = webhooks.get(whatsappToDiscord.get(key.remoteJid));
+            let updatedDiscordMessage;
             if (webhook && discordMessage.webhookId) {
-              await webhook.editMessage(discordMessageId, editPayload);
+              updatedDiscordMessage = await webhook.editMessage(
+                discordMessageId, editPayload
+              );
             } else {
-              await discordMessage.edit({
+              updatedDiscordMessage = await discordMessage.edit({
                 embeds: [{
                   color: 0x25d366,
                   author: discordMessage.embeds[0]?.author,
@@ -483,10 +526,23 @@ function createMessageActionHandlers({
               });
             }
             if (original) {
+              let bridgeAttachmentId = original._bridgeDiscordAttachmentId;
+              if (!hasMedia) {
+                bridgeAttachmentId = undefined;
+              } else if (files.length) {
+                bridgeAttachmentId = undefined;
+                const newAttachments = [
+                  ...(updatedDiscordMessage?.attachments?.values() || []),
+                ].filter(({ id }) => !previousAttachmentIds.has(id));
+                if (newAttachments.length === 1) {
+                  bridgeAttachmentId = newAttachments[0].id;
+                }
+              }
               messageMap.link(discordMessageId, key.remoteJid, {
                 ...original,
-                  message: editedForMapping,
-                  ...(mediaHash ? { _bridgeMediaHash: mediaHash } : {}),
+                message: editedForMapping,
+                ...(mediaHash ? { _bridgeMediaHash: mediaHash } : {}),
+                _bridgeDiscordAttachmentId: bridgeAttachmentId,
               });
             }
             if (Number.isFinite(editedTimestamp) && editedTimestamp > 0) {

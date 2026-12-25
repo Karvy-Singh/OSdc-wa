@@ -386,28 +386,28 @@ function createDiscordMessageHandler({
         await sendMessage(chatId, message.id, { text }, undefined, "text");
       }
 
+      const nextAttachments = message.attachments || new Map();
       const oldAttachments = oldMessage && !oldMessage.partial
         ? oldMessage.attachments || new Map()
         : null;
-      const nextAttachments = message.attachments || new Map();
-      if (oldAttachments) {
-        for (const attachment of oldAttachments.values()) {
-          if (![...nextAttachments.values()].some((next) =>
-            next.id === attachment.id && next.url === attachment.url
-          )) {
-            const sourceId = `attachment:${attachment.id}`;
-            const stale = messageMap.getWhatsAppMessageBySource?.(
-              message.id, sourceId
-            );
-            if (stale) {
-              await whatsapp.sendMessage(chatId, { delete: stale.key });
-              messageMap.unlinkWhatsAppSource?.(message.id, sourceId);
-            } else if (hasSourceLookup) {
-              console.warn("Could not remove edited Discord attachment without its WhatsApp mapping", {
-                discordMessageId: message.id,
-                attachmentId: attachment.id,
-              });
-            }
+      const nextAttachmentIds = new Set(
+        [...nextAttachments.values()].map(({ id }) => `attachment:${id}`)
+      );
+      const mappedSourceIds = messageMap.getWhatsAppSourceIds?.(message.id);
+      const previousAttachmentIds = mappedSourceIds
+        ? mappedSourceIds.filter((sourceId) => sourceId.startsWith("attachment:"))
+        : oldAttachments
+          ? [...oldAttachments.values()]
+            .map(({ id }) => `attachment:${id}`)
+          : [];
+      for (const sourceId of previousAttachmentIds) {
+        if (!nextAttachmentIds.has(sourceId)) {
+          const stale = messageMap.getWhatsAppMessageBySource?.(
+            message.id, sourceId
+          );
+          if (stale) {
+            await whatsapp.sendMessage(chatId, { delete: stale.key });
+            messageMap.unlinkWhatsAppSource?.(message.id, sourceId);
           }
         }
       }
@@ -440,28 +440,26 @@ function createDiscordMessageHandler({
         await sendMessage(chatId, message.id, payload, undefined, sourceId);
       }
 
+      const nextEmbeds = message.embeds || [];
       const oldEmbeds = oldMessage && !oldMessage.partial
         ? oldMessage.embeds || []
         : null;
-      const nextEmbeds = message.embeds || [];
-      if (oldEmbeds) {
-        for (const [index, embed] of oldEmbeds.entries()) {
-          const sourceId = getEmbedMediaId(embed, index);
-          if (!nextEmbeds.some((next, nextIndex) =>
-            getEmbedMediaId(next, nextIndex) === sourceId
-          )) {
-            const stale = messageMap.getWhatsAppMessageBySource?.(
-              message.id, sourceId
-            );
-            if (stale) {
-              await whatsapp.sendMessage(chatId, { delete: stale.key });
-              messageMap.unlinkWhatsAppSource?.(message.id, sourceId);
-            } else if (hasSourceLookup) {
-              console.warn("Could not remove edited Discord embed media without its WhatsApp mapping", {
-                discordMessageId: message.id,
-                mediaUrl: embed.url || embed.image?.url || embed.thumbnail?.url,
-              });
-            }
+      const nextEmbedIds = new Set(
+        nextEmbeds.map((embed, index) => getEmbedMediaId(embed, index))
+      );
+      const previousEmbedIds = mappedSourceIds
+        ? mappedSourceIds.filter((sourceId) => sourceId.startsWith("embed:"))
+        : oldEmbeds
+          ? oldEmbeds.map((embed, index) => getEmbedMediaId(embed, index))
+          : [];
+      for (const sourceId of previousEmbedIds) {
+        if (!nextEmbedIds.has(sourceId)) {
+          const stale = messageMap.getWhatsAppMessageBySource?.(
+            message.id, sourceId
+          );
+          if (stale) {
+            await whatsapp.sendMessage(chatId, { delete: stale.key });
+            messageMap.unlinkWhatsAppSource?.(message.id, sourceId);
           }
         }
       }

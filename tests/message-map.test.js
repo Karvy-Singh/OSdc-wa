@@ -43,6 +43,27 @@ test("tracks and unlinks individual source attachments", () => {
   assert.equal(map.getDiscordMessageId("chat-a", "wa-attachment"), undefined);
 });
 
+test("lists the source IDs currently represented by a Discord message", () => {
+  const map = createMessageMap();
+  map.link(
+    "discord-1",
+    "chat-a",
+    whatsappMessage("chat-a", "wa-text"),
+    "text"
+  );
+  map.link(
+    "discord-1",
+    "chat-a",
+    whatsappMessage("chat-a", "wa-attachment"),
+    "attachment:source-1"
+  );
+
+  assert.deepEqual(map.getWhatsAppSourceIds("discord-1"), [
+    "text",
+    "attachment:source-1",
+  ]);
+});
+
 test("restores source IDs and edit revisions from a persisted message fixture", () => {
   const map = createMessageMap();
   map.link(

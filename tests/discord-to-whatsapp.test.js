@@ -9,11 +9,12 @@ function createHarness(overrides = {}) {
   const calls = [];
   const links = [];
   const quoted = { key: { remoteJid: "chat-a", id: "quoted-wa" } };
+  let messageSequence = overrides.initialSentCount || 0;
   const whatsapp = {
     async sendMessage(chatId, payload, options) {
       calls.push({ chatId, payload, options });
       return {
-        key: { remoteJid: chatId, id: `sent-${calls.length}` },
+        key: { remoteJid: chatId, id: `sent-${++messageSequence}` },
         message: payload.text
           ? { extendedTextMessage: { text: payload.text } }
           : undefined,
@@ -229,6 +230,100 @@ test("ignores stale and repeated Discord edit events", async () => {
     { text: "_*Alice*_\nhello" },
     { text: "_*Alice*_\nlatest", edit: { remoteJid: "chat-a", id: "sent-1" } },
   ]);
+});
+
+test("reconciles repeated same-timestamp edits and partial old snapshots from mapped sources", async () => {
+  const { createMessageMap } = require("../src/helpers/message-map");
+  const messageMap = createMessageMap();
+  const initialHarness = createHarness({ messageMap });
+  const attachment = (id) => ({
+    id,
+    url: `https://example.test/${id}.png`,
+    contentType: "image/png",
+    name: `${id}.png`,
+  });
+  const a = attachment("A");
+  const b = attachment("B");
+  const c = attachment("C");
+  const d = attachment("D");
+  const e = attachment("E");
+  const original = discordMessage({
+    attachments: new Map([[a.id, a], [b.id, b], [c.id, c]]),
+  });
+  await initialHarness.handler(original);
+  const persistedMessages = JSON.parse(JSON.stringify(
+    messageMap.getWhatsAppMessages(original.id)
+  ));
+  const restoredMap = createMessageMap();
+  for (const persistedMessage of persistedMessages) {
+    restoredMap.link(
+      original.id,
+      persistedMessage.key.remoteJid,
+      persistedMessage
+    );
+  }
+  assert.deepEqual(restoredMap.getWhatsAppSourceIds(original.id), [
+    "text",
+    "attachment:A",
+    "attachment:B",
+    "attachment:C",
+  ]);
+  assert.ok(restoredMap.getWhatsAppMessageBySource(
+    original.id, "attachment:A"
+  ));
+  const { calls, handler } = createHarness({
+    initialSentCount: 4,
+    messageMap: restoredMap,
+  });
+
+  const firstEdit = {
+    ...original,
+    editedTimestamp: 200,
+    attachments: new Map([[a.id, a], [c.id, c], [d.id, d]]),
+  };
+  await handler.handleUpdate(original, firstEdit);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(restoredMap.getWhatsAppSourceIds(original.id), [
+    "text",
+    "attachment:A",
+    "attachment:C",
+    "attachment:D",
+  ]);
+  assert.ok(restoredMap.getWhatsAppMessageBySource(
+    original.id, "attachment:A"
+  ));
+
+  const secondEdit = {
+    ...original,
+    editedTimestamp: 200,
+    attachments: new Map([[a.id, a], [d.id, d], [e.id, e]]),
+  };
+  await handler.handleUpdate({ id: original.id, partial: true }, secondEdit);
+  assert.equal(calls.length, 4);
+  await handler.handleUpdate({ id: original.id, partial: true }, secondEdit);
+
+  assert.equal(
+    restoredMap.getWhatsAppMessageBySource("discord-1", "attachment:B"),
+    undefined
+  );
+  assert.equal(
+    restoredMap.getWhatsAppMessageBySource("discord-1", "attachment:C"),
+    undefined
+  );
+  for (const id of ["A", "D", "E"]) {
+    assert.ok(
+      restoredMap.getWhatsAppMessageBySource("discord-1", `attachment:${id}`)
+    );
+  }
+  assert.deepEqual(
+    calls.map(({ payload }) => payload),
+    [
+      { delete: { remoteJid: "chat-a", id: "sent-3" } },
+      { image: { url: d.url }, mimetype: "image/png" },
+      { delete: { remoteJid: "chat-a", id: "sent-4" } },
+      { image: { url: e.url }, mimetype: "image/png" },
+    ]
+  );
 });
 
 test("ignores Discord updates when the mapped WhatsApp destination is missing", async () => {

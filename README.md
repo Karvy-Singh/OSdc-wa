@@ -156,9 +156,12 @@ Discord attachments added by an edit are sent as new WhatsApp messages because
 WhatsApp cannot replace an existing media message; removed attachments are
 deleted only when their original mapping is still available. WhatsApp media
 edits retain unchanged Discord attachments, replace changed media, and remove
-attachments when the edit removes the media. Updates received without a usable
-mapping (including after a restart or after the destination was deleted) are
-ignored rather than forwarded as duplicate messages. Durable links across
+only the mapped media attachment when the edit removes or replaces it. If an
+older mapping has no attachment ID, a unique filename match is used; ambiguous
+matches are preserved rather than risking removal of the wrong file. Updates
+received without a usable mapping (including after a restart or after the
+destination was deleted) are ignored rather than forwarded as duplicate
+messages. Durable links across
 restarts depend on the message-relationship work tracked in issue #10.
 
 Discord custom emoji reactions cannot be represented by WhatsApp. In addition,

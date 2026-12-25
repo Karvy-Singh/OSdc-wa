@@ -40,6 +40,12 @@ function createMessageMap() {
       return [...(discordToWhatsApp.get(discordMessageId) || [])];
     },
 
+    getWhatsAppSourceIds(discordMessageId) {
+      return (discordToWhatsApp.get(discordMessageId) || [])
+        .map(({ _bridgeSourceId }) => _bridgeSourceId)
+        .filter((sourceId) => sourceId !== undefined);
+    },
+
     getDiscordMessageRevision(discordMessageId) {
       return Math.max(
         0,

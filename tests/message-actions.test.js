@@ -292,11 +292,71 @@ test("forwards a changed WhatsApp attachment once and preserves its mapping", as
       contentType: "image/png",
       name: "whatsapp-wa-1.png",
     }],
-    [],
   ]);
   assert.equal(
     messageMap.getWhatsAppMessageById("chat-a", "wa-1").message.imageMessage.caption,
     "after"
+  );
+});
+
+test("replaces only the mapped Discord attachment when filenames collide", async () => {
+  const {
+    discordMessage,
+    handlers,
+    messageMap,
+    webhook,
+    webhookEdits,
+  } = createHarness();
+  const keptAttachment = { id: "kept", name: "same.png" };
+  const replacedAttachment = { id: "replaced", name: "same.png" };
+  const newAttachment = { id: "new", name: "same.png" };
+  discordMessage.attachments = new Map([
+    [keptAttachment.id, keptAttachment],
+    [replacedAttachment.id, replacedAttachment],
+  ]);
+  webhook.editMessage = async (id, payload) => {
+    webhookEdits.push({ id, payload });
+    return {
+      attachments: new Map([
+        [keptAttachment.id, keptAttachment],
+        [newAttachment.id, newAttachment],
+      ]),
+    };
+  };
+  messageMap.link("discord-1", "chat-a", {
+    ...waMessage(),
+    _bridgeDiscordAttachmentId: replacedAttachment.id,
+    message: {
+      imageMessage: {
+        caption: "before",
+        mimetype: "image/png",
+        fileName: "same.png",
+        fileSha256: Buffer.from("old media"),
+      },
+    },
+  });
+
+  await handlers.handleWhatsAppMessageUpdates([{
+    key: { remoteJid: "chat-a", id: "wa-1", fromMe: false },
+    update: {
+      message: { editedMessage: { message: {
+        imageMessage: {
+          caption: "after",
+          mimetype: "image/png",
+          fileName: "same.png",
+          fileSha256: Buffer.from("new media"),
+        },
+      } } },
+    },
+  }]);
+
+  assert.deepEqual(webhookEdits[0].payload.attachments, [
+    { id: "kept", filename: "same.png", description: undefined },
+  ]);
+  assert.equal(
+    messageMap.getWhatsAppMessageById("chat-a", "wa-1")
+      ._bridgeDiscordAttachmentId,
+    "new"
   );
 });
 
@@ -369,6 +429,38 @@ test("ignores stale WhatsApp edit events", async () => {
   assert.equal(webhookEdits[0].payload.content, "latest");
   assert.equal(messageMap.getWhatsAppMessageById("chat-a", "wa-1").message.conversation,
     "latest");
+});
+
+test("deduplicates identical WhatsApp edits but applies conflicting equal-timestamp edits in arrival order", async () => {
+  const { handlers, messageMap, webhookEdits } = createHarness();
+  messageMap.link("discord-1", "chat-a", {
+    ...waMessage(),
+    message: { conversation: "original" },
+  });
+  const update = (text) => ({
+    key: { remoteJid: "chat-a", id: "wa-1", fromMe: false },
+    update: {
+      message: {
+        protocolMessage: {
+          timestampMs: 200,
+          editedMessage: { conversation: text },
+        },
+      },
+    },
+  });
+
+  await handlers.handleWhatsAppMessageUpdates([update("first")]);
+  await handlers.handleWhatsAppMessageUpdates([update("first")]);
+  await handlers.handleWhatsAppMessageUpdates([update("second")]);
+
+  assert.deepEqual(webhookEdits.map(({ payload }) => payload.content), [
+    "first",
+    "second",
+  ]);
+  assert.equal(
+    messageMap.getWhatsAppMessageById("chat-a", "wa-1").message.conversation,
+    "second"
+  );
 });
 
 test("ignores the WhatsApp echo of a Discord edit", async () => {
