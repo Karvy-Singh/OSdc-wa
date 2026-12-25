@@ -25,7 +25,8 @@ as the name and about of the repo suggests, but it **works on any discord server
 - WhatsApp video notes to Discord, plus Discord embeds and forwarded-message
   snapshots to WhatsApp
 - Replies in both directions while preserving the original message reference
-- Text edits, message deletions, and WhatsApp revocations in both directions
+- Text and media-caption edits, added/removed attachment synchronization,
+  message deletions, and WhatsApp revocations in both directions
 - Unicode reaction additions and removals in both directions
 - Pin and unpin changes in both directions
 - WhatsApp mentions displayed with known contact names when available
@@ -149,6 +150,19 @@ The bridge keeps message links in memory, up to the latest 10,000 Discord
 messages. Restarting the process clears those links, so replies and actions on
 older messages cannot be mirrored after a restart. New messages continue to
 work normally.
+
+Text and caption edits update the mapped destination message where supported.
+Discord attachments added by an edit are sent as new WhatsApp messages because
+WhatsApp cannot replace an existing media message; removed attachments are
+deleted only when their original mapping is still available. WhatsApp media
+edits retain unchanged Discord attachments, replace changed media, and remove
+only the mapped media attachment when the edit removes or replaces it. If an
+older mapping has no attachment ID, a unique filename match is used; ambiguous
+matches are preserved rather than risking removal of the wrong file. Updates
+received without a usable mapping (including after a restart or after the
+destination was deleted) are ignored rather than forwarded as duplicate
+messages. Durable links across
+restarts depend on the message-relationship work tracked in issue #10.
 
 Discord custom emoji reactions cannot be represented by WhatsApp. In addition,
 all Discord users act through the one connected WhatsApp account, and WhatsApp

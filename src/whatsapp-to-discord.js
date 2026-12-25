@@ -1,3 +1,4 @@
+const crypto = require("node:crypto");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
 const { renderWebpSticker } = require("./helpers/sticker");
@@ -128,6 +129,7 @@ function createWhatsAppMessageHandler({
         : undefined;
 
       const files = [];
+      let forwardedMediaHash;
       if (hasMedia) {
         let downloadMessage = isLottieSticker
           ? { ...whatsappMessage, message }
@@ -154,6 +156,7 @@ function createWhatsAppMessageHandler({
           "buffer",
           downloadOptions
         );
+        forwardedMediaHash = crypto.createHash("sha256").update(media).digest("base64");
         let attachment = media;
         let mimeType = body.mimetype?.split(";")[0] || "application/octet-stream";
         let extension = mimeType.split("/")[1] || "bin";
@@ -227,7 +230,19 @@ function createWhatsAppMessageHandler({
         });
       }
 
-      messageMap.link(sentMessage.id, chatId, whatsappMessage);
+      messageMap.link(
+        sentMessage.id,
+        chatId,
+        forwardedMediaHash
+          ? {
+            ...whatsappMessage,
+            _bridgeMediaHash: forwardedMediaHash,
+            ...(sentMessage.attachments?.values().next().value?.id
+              ? { _bridgeDiscordAttachmentId: sentMessage.attachments.values().next().value.id }
+              : {}),
+          }
+          : whatsappMessage
+      );
     } catch (error) {
       console.error("WhatsApp -> Discord failed:", error);
     }

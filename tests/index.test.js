@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { createDiscordWebhooks } = require("../src/helpers/webhooks");
@@ -11,7 +12,7 @@ test("startup reports every missing required environment variable", () => {
   delete env.DISCORD_WEBHOOK_URL;
   delete env.DISCORD_WEBHOOK_URLS;
   const result = spawnSync(process.execPath, [path.join(__dirname, "..", "src", "index.js")], {
-    cwd: "/tmp",
+    cwd: os.tmpdir(),
     env,
     encoding: "utf8",
   });

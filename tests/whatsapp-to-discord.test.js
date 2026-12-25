@@ -43,7 +43,12 @@ function createHarness() {
     webhooks: new Map([["channel-a", {
       async send(payload) {
         webhookCalls.push(payload);
-        return { id: `webhook-${webhookCalls.length}` };
+        return {
+          id: `webhook-${webhookCalls.length}`,
+          attachments: new Map(payload.files.length
+            ? [["attachment-1", { id: "attachment-1" }]]
+            : []),
+        };
       },
     }]]),
     whatsapp: { profilePictureUrl: async () => "https://example.test/avatar.png" },
@@ -178,7 +183,7 @@ test("sends mapped replies through the channel with an embed and reply reference
 });
 
 test("downloads media and preserves its filename and MIME type", async () => {
-  const { downloads, handler, webhookCalls } = createHarness();
+  const { downloads, handler, links, webhookCalls } = createHarness();
   const incoming = whatsappMessage({
     documentMessage: {
       caption: "document caption",
@@ -197,6 +202,8 @@ test("downloads media and preserves its filename and MIME type", async () => {
     contentType: "application/pdf",
     name: "report.pdf",
   }]);
+  assert.equal(Buffer.from(links[0][2]._bridgeMediaHash, "base64").length, 32);
+  assert.equal(links[0][2]._bridgeDiscordAttachmentId, "attachment-1");
 });
 
 test("forwards images using the media URL host", async () => {

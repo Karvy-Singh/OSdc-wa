@@ -97,6 +97,10 @@ function getEmbedMediaPayload(embed) {
   return { image: { url }, mimetype };
 }
 
+function getEmbedMediaId(embed, fallback) {
+  return `embed:${embed.video?.url || embed.image?.url || embed.thumbnail?.url || embed.url || fallback}`;
+}
+
 function getGifLinks(embeds) {
   return embeds
     .filter((embed) => {
@@ -141,13 +145,13 @@ function createDiscordMessageHandler({
     }
   }
 
-  async function sendMessage(chatId, discordMessageId, payload, options) {
+  async function sendMessage(chatId, discordMessageId, payload, options, sourceId) {
     if (payload.gif) payload = await toGifPlayback(payload);
     const sentMessage = await getWhatsApp().sendMessage(chatId, payload, options);
-    messageMap.link(discordMessageId, chatId, sentMessage);
+    messageMap.link(discordMessageId, chatId, sentMessage, sourceId);
   }
 
-  async function sendSticker(chatId, discordMessageId, { url, format }, options) {
+  async function sendSticker(chatId, discordMessageId, { url, format }, options, sourceId) {
     const lottie = format === StickerFormatType.Lottie;
     const response = await fetch(url, lottie ? { signal: AbortSignal.timeout(10_000) } : undefined);
     if (!response.ok || (lottie && !response.body)) {
@@ -157,7 +161,7 @@ function createDiscordMessageHandler({
 
     if (lottie) {
       const payload = await renderLottieWebp(await readLottie(response));
-      return sendMessage(chatId, discordMessageId, payload, options);
+      return sendMessage(chatId, discordMessageId, payload, options, sourceId);
     }
 
     const input = Buffer.from(await response.arrayBuffer());
@@ -169,7 +173,7 @@ function createDiscordMessageHandler({
       .webp({ quality: 80 })
       .toBuffer();
 
-    await sendMessage(chatId, discordMessageId, { sticker }, options);
+    await sendMessage(chatId, discordMessageId, { sticker }, options, sourceId);
   }
 
   const deliveries = new Map();
@@ -194,8 +198,12 @@ function createDiscordMessageHandler({
     const forwardedMessage = message.messageSnapshots?.values().next().value;
     const sourceMessage = forwardedMessage || message;
     const embedMedia = (sourceMessage.embeds || [])
-      .map(getEmbedMediaPayload)
-      .filter(Boolean);
+      .map((embed, index) => ({
+        embed,
+        index,
+        payload: getEmbedMediaPayload(embed),
+      }))
+      .filter(({ payload }) => payload);
     if (
       !sourceMessage.content &&
       embedMedia.length === 0 &&
@@ -229,15 +237,17 @@ function createDiscordMessageHandler({
       let forwarded = false;
 
       if (text) {
-        await sendMessage(chatId, message.id, { text }, sendOptions);
+        await sendMessage(chatId, message.id, { text }, sendOptions, "text");
         forwarded = true;
       }
 
-      for (const [, animated, , id] of customEmojis) {
+      for (const [index, [, animated, , id]] of customEmojis.entries()) {
         const extension = animated ? "gif" : "png";
         try {
           const url = `https://cdn.discordapp.com/emojis/${id}.${extension}?size=512&quality=lossless`;
-          await sendSticker(chatId, message.id, { url }, sendOptions);
+          await sendSticker(
+            chatId, message.id, { url }, sendOptions, `emoji:${id}:${index}`
+          );
           forwarded = true;
         } catch (error) {
           console.error(`Could not forward Discord emoji ${id}:`, error);
@@ -246,15 +256,23 @@ function createDiscordMessageHandler({
 
       for (const sticker of sourceMessage.stickers.values()) {
         try {
-          await sendSticker(chatId, message.id, sticker, sendOptions);
+          await sendSticker(
+            chatId, message.id, sticker, sendOptions, `sticker:${sticker.id}`
+          );
           forwarded = true;
         } catch (error) {
           console.error(`Could not forward Discord sticker ${sticker.name}:`, error);
         }
       }
 
-      for (const payload of embedMedia) {
-        await sendMessage(chatId, message.id, payload, sendOptions);
+      for (const { embed, index, payload } of embedMedia) {
+        await sendMessage(
+          chatId,
+          message.id,
+          payload,
+          sendOptions,
+          getEmbedMediaId(embed, index)
+        );
         forwarded = true;
       }
 
@@ -279,7 +297,9 @@ function createDiscordMessageHandler({
           };
         }
 
-        await sendMessage(chatId, message.id, payload, sendOptions);
+        await sendMessage(
+          chatId, message.id, payload, sendOptions, `attachment:${attachment.id}`
+        );
         forwarded = true;
       }
 
@@ -300,7 +320,9 @@ function createDiscordMessageHandler({
     }
   }
 
-  async function handleDiscordMessageUpdate(oldMessage, message) {
+  const updates = new Map();
+
+  async function processDiscordMessageUpdate(oldMessage, message) {
     if (message.partial) {
       try {
         message = await message.fetch();
@@ -320,6 +342,12 @@ function createDiscordMessageHandler({
     const whatsappMessage = messageMap.getWhatsAppMessage(message.id);
     const whatsapp = getWhatsApp();
     if (!whatsappMessage || !whatsapp) return;
+    const editedTimestamp = Number(message.editedTimestamp);
+    if (
+      Number.isFinite(editedTimestamp) &&
+      editedTimestamp > 0 &&
+      editedTimestamp < (messageMap.getDiscordMessageRevision?.(message.id) || 0)
+    ) return;
 
     const { content } = getContent(message);
     const previousText =
@@ -331,27 +359,139 @@ function createDiscordMessageHandler({
       ? `${senderHeader}${content ? `\n${content}` : ""}`
       : content;
     const chatId = whatsappMessage.key.remoteJid;
-    const oldEmbeds = oldMessage && !oldMessage.partial ? oldMessage.embeds || [] : null;
-    const lateMedia = oldEmbeds
-      ? (message.embeds || [])
-        .filter((embed) => !oldEmbeds.some((old) => old.url === embed.url))
-        .map(getEmbedMediaPayload)
-        .filter(Boolean)
-      : [];
 
     try {
-      if (text !== previousText) {
+      const getMappedSource = messageMap.getWhatsAppMessageBySource;
+      const hasSourceLookup = typeof getMappedSource === "function";
+      const textMessage = hasSourceLookup
+        ? getMappedSource.call(messageMap, message.id, "text")
+        : whatsappMessage;
+      const currentText =
+        textMessage?.message?.conversation ||
+        textMessage?.message?.extendedTextMessage?.text ||
+        "";
+      if (textMessage && text !== currentText) {
         await whatsapp.sendMessage(
           chatId,
-          text ? { text, edit: whatsappMessage.key } : { delete: whatsappMessage.key }
+          text
+            ? { text, edit: textMessage.key }
+            : { delete: textMessage.key }
         );
-        whatsappMessage.message = { extendedTextMessage: { text } };
+        if (text) {
+          textMessage.message = { extendedTextMessage: { text } };
+        } else {
+          messageMap.unlinkWhatsAppSource?.(message.id, "text");
+        }
+      } else if (!textMessage && text) {
+        await sendMessage(chatId, message.id, { text }, undefined, "text");
       }
-      for (const payload of lateMedia) {
-        await sendMessage(chatId, message.id, payload);
+
+      const nextAttachments = message.attachments || new Map();
+      const oldAttachments = oldMessage && !oldMessage.partial
+        ? oldMessage.attachments || new Map()
+        : null;
+      const nextAttachmentIds = new Set(
+        [...nextAttachments.values()].map(({ id }) => `attachment:${id}`)
+      );
+      const mappedSourceIds = messageMap.getWhatsAppSourceIds?.(message.id);
+      const previousAttachmentIds = mappedSourceIds
+        ? mappedSourceIds.filter((sourceId) => sourceId.startsWith("attachment:"))
+        : oldAttachments
+          ? [...oldAttachments.values()]
+            .map(({ id }) => `attachment:${id}`)
+          : [];
+      for (const sourceId of previousAttachmentIds) {
+        if (!nextAttachmentIds.has(sourceId)) {
+          const stale = messageMap.getWhatsAppMessageBySource?.(
+            message.id, sourceId
+          );
+          if (stale) {
+            await whatsapp.sendMessage(chatId, { delete: stale.key });
+            messageMap.unlinkWhatsAppSource?.(message.id, sourceId);
+          }
+        }
+      }
+      for (const attachment of nextAttachments.values()) {
+        const sourceId = `attachment:${attachment.id}`;
+        if (
+          [...(oldAttachments?.values() || [])].some((old) =>
+            old.id === attachment.id && old.url === attachment.url
+          ) ||
+          (hasSourceLookup && getMappedSource.call(messageMap, message.id, sourceId))
+        ) continue;
+        const media = { url: attachment.url };
+        const mimeType = attachment.contentType || "application/octet-stream";
+        let payload;
+        if (mimeType === "image/gif") {
+          payload = { gif: attachment.url, fileName: attachment.name || "attachment.gif" };
+        } else if (mimeType.startsWith("image/")) {
+          payload = { image: media, mimetype: mimeType };
+        } else if (mimeType.startsWith("video/")) {
+          payload = { video: media, mimetype: mimeType };
+        } else if (mimeType.startsWith("audio/")) {
+          payload = { audio: media, mimetype: mimeType, ptt: false };
+        } else {
+          payload = {
+            document: media,
+            mimetype: mimeType,
+            fileName: attachment.name || "attachment",
+          };
+        }
+        await sendMessage(chatId, message.id, payload, undefined, sourceId);
+      }
+
+      const nextEmbeds = message.embeds || [];
+      const oldEmbeds = oldMessage && !oldMessage.partial
+        ? oldMessage.embeds || []
+        : null;
+      const nextEmbedIds = new Set(
+        nextEmbeds.map((embed, index) => getEmbedMediaId(embed, index))
+      );
+      const previousEmbedIds = mappedSourceIds
+        ? mappedSourceIds.filter((sourceId) => sourceId.startsWith("embed:"))
+        : oldEmbeds
+          ? oldEmbeds.map((embed, index) => getEmbedMediaId(embed, index))
+          : [];
+      for (const sourceId of previousEmbedIds) {
+        if (!nextEmbedIds.has(sourceId)) {
+          const stale = messageMap.getWhatsAppMessageBySource?.(
+            message.id, sourceId
+          );
+          if (stale) {
+            await whatsapp.sendMessage(chatId, { delete: stale.key });
+            messageMap.unlinkWhatsAppSource?.(message.id, sourceId);
+          }
+        }
+      }
+      for (const [index, embed] of nextEmbeds.entries()) {
+        const sourceId = getEmbedMediaId(embed, index);
+        if (
+          oldEmbeds?.some((old, oldIndex) =>
+            getEmbedMediaId(old, oldIndex) === sourceId
+          ) ||
+          (hasSourceLookup && getMappedSource.call(messageMap, message.id, sourceId))
+        ) continue;
+        const payload = getEmbedMediaPayload(embed);
+        if (payload) await sendMessage(chatId, message.id, payload, undefined, sourceId);
+      }
+      if (Number.isFinite(editedTimestamp) && editedTimestamp > 0) {
+        messageMap.setDiscordMessageRevision?.(message.id, editedTimestamp);
       }
     } catch (error) {
       console.error("Discord -> WhatsApp edit failed:", error);
+    }
+  }
+
+  async function handleDiscordMessageUpdate(oldMessage, message) {
+    const previous = updates.get(message.id);
+    const current = (previous || Promise.resolve())
+      .catch(() => {})
+      .then(() => processDiscordMessageUpdate(oldMessage, message));
+    updates.set(message.id, current);
+    try {
+      await current;
+    } finally {
+      if (updates.get(message.id) === current) updates.delete(message.id);
     }
   }
 

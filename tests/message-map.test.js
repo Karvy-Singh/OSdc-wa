@@ -23,6 +23,69 @@ test("links one Discord message to all of its WhatsApp messages", () => {
   assert.equal(map.getDiscordMessageId("chat-a", "wa-2"), "discord-1");
 });
 
+test("tracks and unlinks individual source attachments", () => {
+  const map = createMessageMap();
+  const attachment = whatsappMessage("chat-a", "wa-attachment");
+  map.link("discord-1", "chat-a", attachment, "attachment:source-1");
+
+  assert.equal(
+    map.getWhatsAppMessageBySource("discord-1", "attachment:source-1").key.id,
+    attachment.key.id
+  );
+  assert.equal(
+    map.unlinkWhatsAppSource("discord-1", "attachment:source-1").key.id,
+    attachment.key.id
+  );
+  assert.equal(
+    map.getWhatsAppMessageBySource("discord-1", "attachment:source-1"),
+    undefined
+  );
+  assert.equal(map.getDiscordMessageId("chat-a", "wa-attachment"), undefined);
+});
+
+test("lists the source IDs currently represented by a Discord message", () => {
+  const map = createMessageMap();
+  map.link(
+    "discord-1",
+    "chat-a",
+    whatsappMessage("chat-a", "wa-text"),
+    "text"
+  );
+  map.link(
+    "discord-1",
+    "chat-a",
+    whatsappMessage("chat-a", "wa-attachment"),
+    "attachment:source-1"
+  );
+
+  assert.deepEqual(map.getWhatsAppSourceIds("discord-1"), [
+    "text",
+    "attachment:source-1",
+  ]);
+});
+
+test("restores source IDs and edit revisions from a persisted message fixture", () => {
+  const map = createMessageMap();
+  map.link(
+    "discord-1",
+    "chat-a",
+    whatsappMessage("chat-a", "wa-attachment"),
+    "attachment:source-1"
+  );
+  map.setDiscordMessageRevision("discord-1", 123);
+  const persistedMessage = JSON.parse(
+    JSON.stringify(map.getWhatsAppMessage("discord-1"))
+  );
+  const restored = createMessageMap();
+  restored.link("discord-1", "chat-a", persistedMessage);
+
+  assert.equal(
+    restored.getWhatsAppMessageBySource("discord-1", "attachment:source-1").key.id,
+    "wa-attachment"
+  );
+  assert.equal(restored.getDiscordMessageRevision("discord-1"), 123);
+});
+
 test("keeps identical WhatsApp IDs in different chats distinct", () => {
   const map = createMessageMap();
   const first = whatsappMessage("chat-a", "same-id");
