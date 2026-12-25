@@ -249,9 +249,11 @@ function createMessageActionHandlers({
     }
   }
 
-  function isCurrentRoute(key, message) {
-    const chatId = resolveMappedChatId(whatsappToDiscord, key, getContactAliases);
-    return message.channelId && whatsappToDiscord.get(chatId) === message.channelId;
+  function isCurrentRoute({ chatId, key }, message) {
+    // A contact's LID alias may not be known yet after a restart.
+    const chatIds = [chatId, resolveMappedChatId(whatsappToDiscord, key, getContactAliases)];
+    return message.channelId &&
+      chatIds.some((id) => whatsappToDiscord.get(id) === message.channelId);
   }
 
   async function handleDiscordMessageDelete(message) {
@@ -264,7 +266,7 @@ function createMessageActionHandlers({
     if (!whatsapp) return;
 
     for (const whatsappMessage of whatsappMessages) {
-      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage.key, message)) continue;
+      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage, message)) continue;
       try {
         await whatsapp.sendMessage(whatsappMessage.key.remoteJid, {
           delete: whatsappMessage.key,
@@ -288,7 +290,7 @@ function createMessageActionHandlers({
       );
       const whatsapp = getWhatsApp();
       if (!whatsappMessage || !whatsapp) return;
-      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage.key, reaction.message)) return;
+      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage, reaction.message)) return;
 
       const chatId =
         resolveMappedChatId(
@@ -422,8 +424,6 @@ function createMessageActionHandlers({
           if (edited) {
             const timestamp = Number(protocol?.timestampMs) || Number(update.messageTimestamp) * 1000;
             await applyWhatsAppEdit(chatId, id, original, edited, timestamp);
-          } else if (original.bridge?.part) {
-            messageMap.unlinkOutput(id, original, true);
           } else {
             messageMap.unlinkDiscordMessage(id);
             const message = await fetchDiscordMessage(chatId, id);

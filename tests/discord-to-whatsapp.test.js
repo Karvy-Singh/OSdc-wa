@@ -218,6 +218,26 @@ test("concurrent Discord updates send only the new attachment and revoke the old
   assert.equal(messageMap.getDiscordMessageId("chat-a", "sent-3"), before.id);
 });
 
+test("the bridge's own revoke doesn't look like a deletion on WhatsApp", async (t) => {
+  const messageMap = createMessageMap();
+  const { handler, whatsapp } = createHarness({ messageMap });
+  const photo = ["a", { contentType: "image/png", url: "https://example.test/a" }];
+  const before = discordMessage({ attachments: new Map([photo]) });
+  const after = { ...before, attachments: new Map(), editedTimestamp: 2000 };
+  await handler(before);
+  const linked = () => messageMap.getDiscordMessageId("chat-a", "sent-2");
+  t.mock.method(console, "error", () => {});
+
+  const seen = [];
+  whatsapp.sendMessage = async () => { seen.push(linked()); throw new Error("offline"); };
+  await handler.handleUpdate(before, after);
+  assert.equal(linked(), before.id);
+  whatsapp.sendMessage = async () => { seen.push(linked()); };
+  await handler.handleUpdate(before, after);
+  assert.deepEqual(seen, [undefined, undefined]);
+  assert.equal(linked(), undefined);
+});
+
 test("a grouped photo gets its own caption without editing or revoking the photo", async () => {
   const messageMap = createMessageMap();
   const { handler, calls } = createHarness({ messageMap });

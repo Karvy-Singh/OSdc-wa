@@ -135,19 +135,38 @@ test("deleting the Discord copy revokes a message that came from WhatsApp", asyn
   assert.deepEqual(sent, [{ chatId: "chat-a", payload: { delete: message.key } }]);
 });
 
-test("an echoed media revoke leaves the Discord source and the other outputs alone", async () => {
-  const { handlers, messageMap, deleted, sent } = createHarness();
-  const text = { ...waMessage(), bridge: { part: "text" } };
-  const photo = { ...waMessage("wa-2"), bridge: { part: "file:a" } };
-  messageMap.link("discord-1", "chat-a", text);
-  messageMap.link("discord-1", "chat-a", photo);
-  await handlers.handleWhatsAppMessageUpdates([{
-    key: { ...photo.key, fromMe: true }, update: { messageStubType: 1 },
-  }]);
-  assert.deepEqual(deleted, []);
-  assert.equal(messageMap.getDiscordMessageId("chat-a", "wa-2"), undefined);
-  await handlers.handleDiscordMessageDelete({ id: "discord-1", guildId: "guild-a" });
-  assert.deepEqual(sent, [{ chatId: "chat-a", payload: { delete: text.key } }]);
+test("deleting one WhatsApp part of a Discord message deletes the source", async () => {
+  const { handlers, messageMap, deleted } = createHarness();
+  const photo = waMessage("wa-2");
+  messageMap.link("discord-1", "chat-a", { ...waMessage(), bridge: { part: "text" } });
+  messageMap.link("discord-1", "chat-a", { ...photo, bridge: { part: "file:a" } });
+
+  await handlers.handleWhatsAppMessageUpdates([
+    { key: { ...photo.key, participant: "admin" }, update: { messageStubType: 1 } },
+  ]);
+
+  assert.deepEqual(deleted, ["discord-1"]);
+  assert.deepEqual(messageMap.getWhatsAppMessages("discord-1"), []);
+});
+
+test("a restarted bridge revokes a contact message before it knows the LID alias", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+  const file = path.join(dir, "links.sqlite");
+  let map = createMessageMap(file);
+  t.after(() => {
+    map.close();
+    fs.rmSync(dir, { force: true, recursive: true });
+  });
+  const key = { remoteJid: "456@lid", id: "wa-1" };
+  map.link("discord-1", "chat-a", { key });
+  map.close();
+  map = createMessageMap(file);
+  const { handlers, sent } = createHarness(map);
+
+  await handlers.handleDiscordMessageDelete({
+    id: "discord-1", guildId: "guild-a", channelId: "channel-a",
+  });
+  assert.deepEqual(sent, [{ chatId: "456@lid", payload: { delete: key } }]);
 });
 
 test("WhatsApp revocation deletes and unlinks the mapped Discord message", async () => {

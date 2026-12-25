@@ -175,7 +175,8 @@ The bridge falls back to memory if it cannot open the store. Restored links
 do not include the message body needed for WhatsApp quote previews.
 
 A deleted message keeps only its ID, so WhatsApp sending it or an old edit
-again does not bring it back.
+again does not bring it back. After a restart, this also needs
+`MESSAGE_MAP_PATH`.
 
 ## Limitations
 

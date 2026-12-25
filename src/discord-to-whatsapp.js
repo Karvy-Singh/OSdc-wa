@@ -352,10 +352,13 @@ function createDiscordMessageHandler({
       if (part.startsWith("file:") && !next.hasFiles) continue;
       if (part.startsWith("embed:") && !next.hasEmbeds) continue;
       if (!output.missing) {
+        // Our own revoke can echo back before the send resolves.
+        output.missing = true;
         try {
           await whatsapp.sendMessage(chatId, { delete: output.key });
         } catch (error) {
-          if (!isMissingMessage(error)) throw error;
+          output.missing = isMissingMessage(error);
+          if (!output.missing) throw error;
         }
       }
       messageMap.unlinkOutput(id, output);

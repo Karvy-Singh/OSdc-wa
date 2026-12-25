@@ -364,16 +364,25 @@ async function connectWhatsApp() {
     let previous;
     return Promise.all(messages.map((message) => {
       const { key, message: content } = message;
+      // Baileys can fold a revoke into the message it deletes.
+      if (message.messageStubType === baileys.WAMessageStubType.REVOKE) return;
+
+      const before = previous;
       if (content?.editedMessage || content?.protocolMessage?.editedMessage) {
-        return messageActionHandlers.handleWhatsAppMessageUpdates(
-          [{ key, update: message }], type === "notify" ? handleWhatsAppMessage : undefined
+        const forwardNew = async (folded) => {
+          await before;
+          await handleWhatsAppMessage(folded);
+        };
+        const edit = messageActionHandlers.handleWhatsAppMessageUpdates(
+          [{ key, update: message }], type === "notify" ? forwardNew : undefined
         );
+        previous = Promise.all([before, edit]);
+        return edit;
       }
       if (type !== "notify") return;
 
       // Reserve every key before awaiting the first upload, but keep send order.
       const id = `${resolveChatId(key)}:${key.id}`;
-      const before = previous;
       pendingMessages.set(id, content);
       previous = messageMap.run(id, async () => {
         try {

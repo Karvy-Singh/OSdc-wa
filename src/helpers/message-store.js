@@ -24,7 +24,10 @@ function openMessageStore(file, restore) {
         if (!Array.isArray(row) || row.some(([, item]) => !item?.key?.remoteJid || !item.key.id)) {
           throw new Error("Invalid message link");
         }
-        for (const [key, item] of row) restore(id, key, { ...item, restored: true });
+        for (const [key, item] of row) {
+          const chatId = key.slice(0, -item.key.id.length - 1);
+          restore(id, key, { ...item, chatId, restored: true });
+        }
       } catch {
         console.warn("Skipping a damaged message link");
       }
