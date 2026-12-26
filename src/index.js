@@ -32,13 +32,11 @@ const {
 const qrcode = require("qrcode-terminal");
 const { createDiscordMessageHandler } = require("./discord-to-whatsapp");
 const { createControlServer, listenOnSocket } = require("./control-server");
-const {
-  createBridgeController,
-  resolveMappedChatId,
-} = require("./helpers/bridge-control");
+const { createBridgeController, resolveMappedChatId } = require("./helpers/bridge-control");
+const { createBridgeMappings } = require("./helpers/bridge-mappings");
 const { createMessageActionHandlers } = require("./helpers/message-actions");
 const { createMessageMap } = require("./helpers/message-map");
-const { createDiscordWebhooks } = require("./helpers/webhooks");
+const { createRoutingPolicy } = require("./helpers/routing");
 const { createWhatsAppMessageHandler } = require("./whatsapp-to-discord");
 
 const discord = new DiscordClient({
@@ -57,89 +55,61 @@ const BRIDGE_CONFIG_PATH = path.resolve(
 );
 const CONTROL_SOCKET_PATH =
   process.env.CONTROL_SOCKET_PATH || path.resolve("control.sock");
-const whatsappToDiscord = new Map();
-const discordToWhatsApp = new Map();
-const messageMap = createMessageMap(process.env.MESSAGE_MAP_PATH);
 const whatsappPushNames = new Map();
-const webhooks = new Map();
-const discordWebhookIds = new Set();
 let whatsappConnected = false;
-let activeBridgeConfig;
-
-function getBridgeConfig() {
-  const config = fs.existsSync(".env")
-    ? dotenv.parse(fs.readFileSync(".env", "utf8"))
-    : process.env;
-  const persisted = fs.existsSync(BRIDGE_CONFIG_PATH)
-    ? JSON.parse(fs.readFileSync(BRIDGE_CONFIG_PATH, "utf8"))
-    : undefined;
-  return {
-    bridgeMap: persisted?.bridgeMap || JSON.parse(config.BRIDGE_MAP || "{}"),
-    webhookUrls:
-      persisted?.webhookUrls || JSON.parse(config.DISCORD_WEBHOOK_URLS || "{}"),
-    fallbackWebhookUrl: config.DISCORD_WEBHOOK_URL,
-  };
-}
-
-function applyBridgeConfig({ bridgeMap, webhookUrls, fallbackWebhookUrl }) {
-  const nextWebhooks = createDiscordWebhooks({
-    channelIds: Object.values(bridgeMap),
-    webhookUrls: new Map(Object.entries(webhookUrls)),
-    fallbackUrl: fallbackWebhookUrl,
-    createWebhook: (url) => new WebhookClient({ url }),
-  });
-  const nextWebhookIds = new Set(
-    [...nextWebhooks.values()].map((webhook) => webhook.id).filter(Boolean)
-  );
-
-  whatsappToDiscord.clear();
-  for (const [chatId, channelId] of Object.entries(bridgeMap)) {
-    whatsappToDiscord.set(chatId, channelId);
-  }
-
-  discordToWhatsApp.clear();
-  for (const [chatId, channelId] of whatsappToDiscord) {
-    discordToWhatsApp.set(channelId, chatId);
-  }
-
-  webhooks.clear();
-  for (const [channelId, webhook] of nextWebhooks) {
-    webhooks.set(channelId, webhook);
-  }
-
-  discordWebhookIds.clear();
-  for (const webhookId of nextWebhookIds) {
-    discordWebhookIds.add(webhookId);
-  }
-
-  activeBridgeConfig = { bridgeMap, webhookUrls, fallbackWebhookUrl };
-
-  console.log(
-    `Bridge mappings loaded: ${whatsappToDiscord.size} WhatsApp chat(s), ${webhooks.size} Discord channel(s)`
-  );
-  return messageActionHandlers?.initializeDiscordPins();
-}
-
-function reloadBridgeMappings() {
-  return applyBridgeConfig(getBridgeConfig());
-}
-
-function persistBridgeConfig(bridgeMap, webhookUrls) {
-  const temporaryPath = `${BRIDGE_CONFIG_PATH}.tmp`;
-  fs.writeFileSync(
-    temporaryPath,
-    `${JSON.stringify({ bridgeMap, webhookUrls }, null, 2)}\n`,
-    { mode: 0o600 }
-  );
-  fs.renameSync(temporaryPath, BRIDGE_CONFIG_PATH);
-  fs.chmodSync(BRIDGE_CONFIG_PATH, 0o600);
-}
-
+let groupRefresh;
+let groupRetry;
 let whatsapp;
 let baileys;
 let messageActionHandlers;
 
-reloadBridgeMappings();
+const bridgeMappings = createBridgeMappings({
+  configPath: BRIDGE_CONFIG_PATH,
+  readEnvironment: () => fs.existsSync(".env")
+    ? dotenv.parse(fs.readFileSync(".env", "utf8"))
+    : process.env,
+  createWebhook: (url) => new WebhookClient({ url }),
+  createChannelWebhook: async (channelId) => {
+    const channel = await discord.channels.fetch(channelId);
+    return channel.createWebhook({ name: "WhatsApp Bridge" });
+  },
+  unlinkChannel: (chatId, channelId) => messageMap.unlinkChannel(chatId, channelId),
+  onChange: () => {
+    if (discord.isReady()) return messageActionHandlers?.initializeDiscordPins();
+  },
+});
+const { whatsappToDiscord, discordToWhatsApp, webhooks, discordWebhookIds } = bridgeMappings;
+const messageMap = createMessageMap(process.env.MESSAGE_MAP_PATH, (chatId) => whatsappToDiscord.get(chatId));
+const routing = createRoutingPolicy({
+  discordToWhatsApp,
+  fetchGroup: (chatId) => whatsappConnected ? whatsapp.groupMetadata(chatId) : undefined,
+});
+
+function logBridgeMappings() {
+  console.log(
+    `Bridge mappings loaded: ${whatsappToDiscord.size} WhatsApp chat(s), ${discordToWhatsApp.size} Discord channel(s)`
+  );
+}
+
+logBridgeMappings();
+
+// Share group discovery requests without letting an old socket update the new session.
+function fetchGroups() {
+  if (groupRefresh) return groupRefresh;
+  const socket = whatsapp;
+  clearTimeout(groupRetry);
+  groupRefresh = socket.groupFetchAllParticipating().then((groups) => {
+    if (socket === whatsapp && whatsappConnected) return groups;
+  }).catch((error) => {
+    if (socket === whatsapp && whatsappConnected) {
+      groupRetry = setTimeout(bridgeController.getGroups, 30_000);
+    }
+    throw error;
+  }).finally(() => {
+    if (socket === whatsapp) groupRefresh = undefined;
+  });
+  return groupRefresh;
+}
 
 async function getDiscordChannels() {
   if (!discord.isReady()) return [];
@@ -166,14 +136,6 @@ async function getDiscordChannels() {
     );
 }
 
-function getPersistedWebhookUrls() {
-  const urls = { ...activeBridgeConfig.webhookUrls };
-  for (const [channelId, webhook] of webhooks) {
-    if (webhook.url) urls[channelId] = webhook.url;
-  }
-  return urls;
-}
-
 function rememberWhatsAppPushNames(contacts) {
   for (const contact of contacts || []) {
     if (!contact.notify) continue;
@@ -184,33 +146,13 @@ function rememberWhatsAppPushNames(contacts) {
 }
 
 const bridgeController = createBridgeController({
-  whatsappToDiscord,
+  bridgeMappings,
   getDiscordChannels,
   isDiscordReady: () => discord.isReady(),
   isWhatsAppConnected: () => whatsappConnected,
-  fetchGroups: () => whatsapp?.groupFetchAllParticipating(),
+  fetchGroups,
   getSelfJids: () => [whatsapp?.user?.id, whatsapp?.user?.lid],
   rememberPushNames: rememberWhatsAppPushNames,
-  ensureWebhook: async (channelId) => {
-    const webhookUrls = getPersistedWebhookUrls();
-    if (!webhookUrls[channelId]) {
-      const channel = await discord.channels.fetch(channelId);
-      const webhook = await channel.createWebhook({ name: "WhatsApp Bridge" });
-      activeBridgeConfig = {
-        ...activeBridgeConfig,
-        webhookUrls: { ...webhookUrls, [channelId]: webhook.url },
-      };
-    }
-  },
-  persistAndApply: (bridgeMap) => {
-    const webhookUrls = getPersistedWebhookUrls();
-    persistBridgeConfig(bridgeMap, webhookUrls);
-    applyBridgeConfig({
-      bridgeMap,
-      webhookUrls,
-      fallbackWebhookUrl: activeBridgeConfig.fallbackWebhookUrl,
-    });
-  },
 });
 
 discord.once("ready", () => {
@@ -219,6 +161,7 @@ discord.once("ready", () => {
 });
 
 const handleDiscordMessage = createDiscordMessageHandler({
+  routing,
   discordGuildId: DISCORD_GUILD_ID,
   discordWebhookIds,
   discordToWhatsApp,
@@ -242,7 +185,8 @@ discord.on("channelPinsUpdate", (channel) =>
 
 process.on("SIGHUP", async () => {
   try {
-    await reloadBridgeMappings();
+    await bridgeMappings.reload();
+    logBridgeMappings();
   } catch (error) {
     console.error(
       "Could not reload bridge mappings; keeping the current configuration:",
@@ -267,7 +211,7 @@ async function connectWhatsApp() {
   const { version } = await baileys.fetchLatestWaWebVersion();
 
   const pendingMessages = new Map();
-  whatsapp = baileys.default({
+  const socket = baileys.default({
     auth: state,
     version,
     getMessage: async ({ remoteJid, remoteJidAlt, id }) => {
@@ -280,19 +224,23 @@ async function connectWhatsApp() {
       );
     },
   });
+  whatsapp = socket;
   messageActionHandlers = createMessageActionHandlers({
+    routing,
+    getContactAliases: bridgeController.getContactAliases,
     baileys,
     discord,
     discordGuildId: DISCORD_GUILD_ID,
+    discordToWhatsApp,
     getWhatsApp: () => whatsapp,
     messageMap,
     pushNames: whatsappPushNames,
     webhooks,
     whatsappToDiscord,
-    getContactAliases: bridgeController.getContactAliases,
   });
-  if (discord.isReady()) await messageActionHandlers.initializeDiscordPins();
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
+    routing,
+    getContactAliases: bridgeController.getContactAliases,
     baileys,
     discord,
     webhooks,
@@ -302,34 +250,31 @@ async function connectWhatsApp() {
     pushNames: whatsappPushNames,
     invalidateDiscordSenderContext:
       handleDiscordMessage.invalidateSenderContext,
-    getContactAliases: bridgeController.getContactAliases,
   });
-  whatsapp.ev.on("creds.update", saveCreds);
-  whatsapp.ev.on("messages.update", (updates) =>
+  const updateGroups = (updates) => {
+    if (socket === whatsapp && whatsappConnected) routing.updateGroups(updates);
+  };
+  socket.ev.on("groups.update", updateGroups);
+  socket.ev.on("groups.upsert", updateGroups);
+  socket.ev.on("creds.update", saveCreds);
+  socket.ev.on("messages.update", (updates) =>
     messageActionHandlers.handleWhatsAppMessageUpdates(updates)
   );
-  whatsapp.ev.on("messages.reaction", (reactions) =>
+  socket.ev.on("messages.reaction", (reactions) =>
     messageActionHandlers.handleWhatsAppReactions(reactions)
   );
-  whatsapp.ev.on("contacts.upsert", (contacts) =>
-    bridgeController.rememberContacts(contacts)
-  );
-  whatsapp.ev.on("contacts.update", (contacts) =>
-    bridgeController.rememberContacts(contacts)
-  );
-  whatsapp.ev.on("chats.upsert", (chats) =>
-    bridgeController.rememberChats(chats)
-  );
-  whatsapp.ev.on("chats.update", (chats) =>
-    bridgeController.rememberChats(chats)
-  );
-  whatsapp.ev.on("messaging-history.set", ({ chats, contacts }) => {
+  socket.ev.on("contacts.upsert", bridgeController.rememberContacts);
+  socket.ev.on("contacts.update", bridgeController.rememberContacts);
+  socket.ev.on("chats.upsert", bridgeController.rememberChats);
+  socket.ev.on("chats.update", bridgeController.rememberChats);
+  socket.ev.on("messaging-history.set", ({ chats, contacts }) => {
     bridgeController.rememberContacts(contacts);
     bridgeController.rememberChats(chats);
   });
-  whatsapp.ev.on(
+  socket.ev.on(
     "connection.update",
     async ({ connection, lastDisconnect, qr }) => {
+      if (socket !== whatsapp) return;
       if (qr) {
         console.log("Scan this QR code with WhatsApp:");
         qrcode.generate(qr, { small: true });
@@ -338,15 +283,16 @@ async function connectWhatsApp() {
       if (connection === "open") {
         whatsappConnected = true;
         console.log("WhatsApp connected");
-        const groups = await whatsapp.groupFetchAllParticipating();
-        bridgeController.rememberGroups(groups);
-        for (const group of Object.values(groups)) {
-          console.log(group.subject || "Unnamed group", group.id);
-        }
+        const groups = await bridgeController.getGroups();
+        for (const group of groups) console.log(group.name, group.id);
       }
 
       if (connection === "close") {
         whatsappConnected = false;
+        clearTimeout(groupRetry);
+        groupRefresh = undefined;
+        routing.replaceGroups([]);
+        bridgeController.rememberGroups([]);
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         if (statusCode !== baileys.DisconnectReason.loggedOut) {
           connectWhatsApp().catch(console.error);
@@ -358,7 +304,8 @@ async function connectWhatsApp() {
       }
     }
   );
-  whatsapp.ev.on("messages.upsert", ({ messages, type }) => {
+  socket.ev.on("messages.upsert", ({ messages, type }) => {
+    if (socket !== whatsapp) return;
     for (const message of messages) {
       bridgeController.rememberDirectMessageContact(message);
     }
@@ -366,7 +313,9 @@ async function connectWhatsApp() {
     return Promise.all(messages.map((message) => {
       const { key, message: content } = message;
       // Baileys can fold a revoke into the message it deletes.
-      if (message.messageStubType === baileys.WAMessageStubType.REVOKE) return;
+      if (message.messageStubType === baileys.WAMessageStubType.REVOKE) {
+        return messageActionHandlers.handleWhatsAppMessageUpdates([{ key, update: message }]);
+      }
 
       const before = previous;
       if (content?.editedMessage || content?.protocolMessage?.editedMessage) {
@@ -397,6 +346,7 @@ async function connectWhatsApp() {
       return previous;
     }));
   });
+  if (discord.isReady()) await messageActionHandlers.initializeDiscordPins();
 }
 
 async function main() {

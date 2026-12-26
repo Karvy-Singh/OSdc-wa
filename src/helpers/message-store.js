@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { serialize, deserialize } = require("node:v8");
 
-function openMessageStore(file, restore) {
+function openMessageStore(file, restore, revoked, limit) {
   let db;
   try {
     const { DatabaseSync } = require("node:sqlite");
@@ -13,6 +13,13 @@ function openMessageStore(file, restore) {
     }
     db = new DatabaseSync(file);
     db.exec("CREATE TABLE IF NOT EXISTS links (id TEXT PRIMARY KEY, outputs BLOB NOT NULL)");
+    db.exec("CREATE TABLE IF NOT EXISTS revoked (message_key TEXT PRIMARY KEY)");
+    db.prepare("DELETE FROM revoked WHERE rowid IN (SELECT rowid FROM revoked ORDER BY rowid DESC LIMIT -1 OFFSET ?)").run(limit);
+    for (const row of db.prepare("SELECT message_key FROM revoked ORDER BY rowid").all()) {
+      revoked.add(row.message_key);
+    }
+    const revoke = db.prepare("INSERT OR IGNORE INTO revoked VALUES (?)");
+    const expire = db.prepare("DELETE FROM revoked WHERE message_key = ?");
     const put = db.prepare(`
       INSERT INTO links VALUES (?, ?)
       ON CONFLICT(id) DO UPDATE SET outputs = excluded.outputs
@@ -26,7 +33,7 @@ function openMessageStore(file, restore) {
         }
         for (const [key, item] of row) {
           const chatId = key.slice(0, -item.key.id.length - 1);
-          restore(id, key, { ...item, chatId, restored: true });
+          restore(id, { ...item, chatId, restored: true }, item.channelId);
         }
       } catch {
         console.warn("Skipping a damaged message link");
@@ -34,7 +41,15 @@ function openMessageStore(file, restore) {
     }
     return {
       close: () => db.close(),
-      save(id, messages) {
+      revoke(key, oldest) {
+        try {
+          revoke.run(key);
+          if (oldest) expire.run(oldest);
+        } catch (error) {
+          console.error("Could not save revocation:", error.message);
+        }
+      },
+      save(id, messages, channelId) {
         try {
           if (!messages?.size) return remove.run(id);
           // Baileys needs the original message secret for later encrypted edits.
@@ -49,6 +64,7 @@ function openMessageStore(file, restore) {
                 ...(participant && { participant }),
               },
               bridge,
+              channelId,
               missing,
               message: messageSecret ? { messageContextInfo: { messageSecret } } : undefined,
             }];

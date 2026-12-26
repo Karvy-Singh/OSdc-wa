@@ -1,5 +1,4 @@
 const assert = require("node:assert/strict");
-const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -11,23 +10,6 @@ const {
 } = require("../src/control-server");
 const { createMessageActionHandlers } = require("../src/helpers/message-actions");
 const { createMessageMap } = require("../src/helpers/message-map");
-
-async function listenForTest(t, server) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "osdc-control-"));
-  t.after(() => {
-    server.close();
-    fs.rmSync(directory, { force: true, recursive: true });
-  });
-  if (process.platform === "win32") {
-    const pipe = `\\\\.\\pipe\\${path.basename(directory)}`;
-    server.listen(pipe);
-    await once(server, "listening");
-    return pipe;
-  }
-  const socketPath = path.join(directory, "control.sock");
-  await listenOnSocket(server, socketPath);
-  return socketPath;
-}
 
 function request(socketPath, method, requestPath, body) {
   return new Promise((resolve, reject) => {
@@ -61,20 +43,41 @@ function request(socketPath, method, requestPath, body) {
   });
 }
 
+async function startControlServer(t, handlers) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "osdc-control-"));
+  const windows = process.platform === "win32";
+  const socketPath = windows
+    ? "\\\\.\\pipe\\" + path.basename(directory)
+    : path.join(directory, "control.sock");
+  const server = createControlServer(handlers);
+  t.after(async () => {
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(directory, { force: true, recursive: true });
+  });
+  if (windows) {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+  } else {
+    await listenOnSocket(server, socketPath);
+  }
+  return socketPath;
+}
+
 test("control server exposes state and validates mapping operations", async (t) => {
   const operations = [];
-  const server = createControlServer({
+  const socketPath = await startControlServer(t, {
     addMapping: async (mapping) => {
       operations.push(["add", mapping]);
       return mapping;
     },
     getState: async () => ({ connections: { discord: true, whatsapp: true } }),
-    removeMapping: async (chatId) => {
-      operations.push(["remove", chatId]);
-      return { chatId };
+    removeMapping: async (chatId, channelId) => {
+      operations.push(["remove", chatId, channelId]);
+      return channelId === undefined ? { chatId } : { chatId, channelId };
     },
   });
-  const socketPath = await listenForTest(t, server);
 
   const state = await request(socketPath, "GET", "/v1/state");
   assert.equal(state.statusCode, 200);
@@ -88,23 +91,34 @@ test("control server exposes state and validates mapping operations", async (t) 
   assert.equal(added.statusCode, 201);
   assert.deepEqual(added.body, mapping);
 
-  const removed = await request(
+  const removedPair = await request(
+    socketPath,
+    "DELETE",
+    `/v1/mappings/${encodeURIComponent(mapping.chatId)}/${encodeURIComponent(mapping.channelId)}`
+  );
+  assert.deepEqual(removedPair, { statusCode: 200, body: mapping });
+
+  const removedChat = await request(
     socketPath,
     "DELETE",
     `/v1/mappings/${encodeURIComponent(mapping.chatId)}`
   );
-  assert.equal(removed.statusCode, 200);
+  assert.deepEqual(removedChat, { statusCode: 200, body: { chatId: mapping.chatId } });
+  assert.equal((await request(socketPath, "DELETE", "/v1/mappings/%ZZ/channel")).statusCode, 400);
+  assert.equal((await request(socketPath, "DELETE", "/v1/mappings/chat/channel/extra")).statusCode, 404);
   assert.deepEqual(operations, [
     ["add", mapping],
-    ["remove", mapping.chatId],
+    ["remove", mapping.chatId, mapping.channelId],
+    ["remove", mapping.chatId, undefined],
   ]);
 });
 
 test("pin forwarding follows mappings added and removed over the socket", async (t) => {
-  const mappings = new Map();
+  const whatsappToDiscord = new Map();
+  const discordToWhatsApp = new Map();
   const messageMap = createMessageMap();
   const key = { remoteJid: "chat-a", id: "wa-1" };
-  messageMap.link("discord-1", key.remoteJid, { key });
+  messageMap.link("discord-1", key.remoteJid, { key }, "channel-a");
   const pins = new Set(["discord-1"]);
   const mirrored = [];
   const sent = [];
@@ -124,7 +138,13 @@ test("pin forwarding follows mappings added and removed over the socket", async 
       async sendMessage(chatId, { type }) { sent.push([chatId, type]); },
     }),
     messageMap,
-    whatsappToDiscord: mappings,
+    whatsappToDiscord,
+    discordToWhatsApp,
+    routing: {
+      refreshGroup() {},
+      toDiscord: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
+      toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
+    },
   });
   const fromWhatsApp = (type, fromMe = false) => handlers.handleWhatsAppPin({
     key: { remoteJid: key.remoteJid, fromMe },
@@ -132,19 +152,20 @@ test("pin forwarding follows mappings added and removed over the socket", async 
   });
   await handlers.initializeDiscordPins();
 
-  const server = createControlServer({
+  const socketPath = await startControlServer(t, {
     async addMapping(mapping) {
-      mappings.set(mapping.chatId, mapping.channelId);
+      whatsappToDiscord.set(mapping.chatId, [mapping.channelId]);
+      discordToWhatsApp.set(mapping.channelId, mapping.chatId);
       await handlers.initializeDiscordPins();
       return mapping;
     },
     async removeMapping(chatId) {
-      mappings.delete(chatId);
+      whatsappToDiscord.delete(chatId);
+      discordToWhatsApp.delete(channel.id);
       await handlers.initializeDiscordPins();
       return { chatId };
     },
   });
-  const socketPath = await listenForTest(t, server);
 
   const mapping = { chatId: key.remoteJid, channelId: channel.id };
   const add = () => request(socketPath, "POST", "/v1/mappings", mapping);
@@ -157,8 +178,13 @@ test("pin forwarding follows mappings added and removed over the socket", async 
   assert.deepEqual(sent, [["chat-a", 2], ["chat-a", 1]]);
 
   const pending = Promise.withResolvers();
-  t.mock.method(channel.messages, "fetch", () => pending.promise, { times: 1 });
+  const fetching = Promise.withResolvers();
+  t.mock.method(channel.messages, "fetch", () => {
+    fetching.resolve();
+    return pending.promise;
+  }, { times: 1 });
   const unpin = fromWhatsApp(2);
+  await fetching.promise;
   const removed = await request(socketPath, "DELETE", "/v1/mappings/chat-a");
   assert.equal(removed.statusCode, 200);
   pending.resolve(message);
@@ -176,12 +202,11 @@ test("pin forwarding follows mappings added and removed over the socket", async 
 });
 
 test("control server rejects malformed JSON", async (t) => {
-  const server = createControlServer({
+  const socketPath = await startControlServer(t, {
     addMapping: async () => ({}),
     getState: async () => ({}),
     removeMapping: async () => ({}),
   });
-  const socketPath = await listenForTest(t, server);
 
   const result = await new Promise((resolve, reject) => {
     const outgoing = http.request(
