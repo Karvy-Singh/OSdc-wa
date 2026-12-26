@@ -1,4 +1,5 @@
 const fs = require("node:fs");
+const { supportPollV6 } = require("./helpers/poll-v6");
 const { createPollTracker } = require("./helpers/poll-tracker");
 const { startDiscordVoteSync } = require("./helpers/discord-votes");
 const path = require("node:path");
@@ -407,6 +408,7 @@ async function connectWhatsApp() {
 
 async function main() {
   baileys = await import("@whiskeysockets/baileys");
+  supportPollV6(baileys.proto);
   const controlServer = createControlServer({
     addMapping: bridgeController.addMapping,
     getState: bridgeController.getControlState,
