@@ -13,7 +13,6 @@ async function pollResultsText({ discord, pollTracker, platform, messageId }) {
   return [
     `📊 Results: ${poll.question}`,
     ...pollTracker.results(poll).map(({ name, votes }) => `- ${name}: ${votes}`),
-    "WhatsApp votes are not counted yet.",
   ].join("\n");
 }
 

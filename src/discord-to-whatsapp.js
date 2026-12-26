@@ -313,6 +313,8 @@ function createDiscordMessageHandler({
           whatsappId: sent.key.id,
           channelId: message.channelId,
           question: poll.poll.name,
+          secret: sent.message?.messageContextInfo?.messageSecret,
+          createdByBridge: true,
           options: poll.poll.values,
         });
         forwarded = true;

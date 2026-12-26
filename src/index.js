@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const { supportPollV6 } = require("./helpers/poll-v6");
+const { recordWhatsAppVote } = require("./helpers/whatsapp-votes");
 const { createPollTracker } = require("./helpers/poll-tracker");
 const { startDiscordVoteSync } = require("./helpers/discord-votes");
 const path = require("node:path");
@@ -368,6 +369,7 @@ async function connectWhatsApp() {
   whatsapp.ev.on("messages.upsert", ({ messages, type }) => {
     for (const message of messages) {
       bridgeController.rememberDirectMessageContact(message);
+      recordWhatsAppVote({ baileys, pollTracker, message, me: whatsapp.user });
     }
     let previous;
     return Promise.all(messages.map((message) => {

@@ -338,6 +338,15 @@ function createWhatsAppMessageHandler({
           whatsappId: whatsappMessage.key.id,
           channelId: discordChannelId,
           question: poll.question.text,
+          secret: whatsappMessage.message?.messageContextInfo?.messageSecret ??
+            baileys.normalizeMessageContent(whatsappMessage.message)
+              ?.messageContextInfo?.messageSecret,
+          creatorJids: [
+            whatsappMessage.key.participant,
+            whatsappMessage.key.participantAlt,
+            whatsappMessage.key.remoteJid,
+            whatsappMessage.key.remoteJidAlt,
+          ],
           options: poll.answers.map((answer) => answer.text),
         });
       }
