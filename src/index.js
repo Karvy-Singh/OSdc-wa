@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const { createPollTracker } = require("./helpers/poll-tracker");
+const { startDiscordVoteSync } = require("./helpers/discord-votes");
 const path = require("node:path");
 const dotenv = require("dotenv");
 
@@ -219,6 +220,7 @@ discord.once("ready", () => {
 });
 
 const pollTracker = createPollTracker();
+startDiscordVoteSync(discord, pollTracker);
 
 const handleDiscordMessage = createDiscordMessageHandler({
   pollTracker,

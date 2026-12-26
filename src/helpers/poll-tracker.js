@@ -34,6 +34,11 @@ function createPollTracker({ now = Date.now } = {}) {
     else poll.votes[platform].delete(voterId);
   }
 
+  function list() {
+    removeExpired();
+    return [...new Set(polls.values())];
+  }
+
   function results(poll) {
     const counts = poll.options.map((name) => ({ name, votes: 0 }));
     for (const voters of Object.values(poll.votes)) {
@@ -46,7 +51,7 @@ function createPollTracker({ now = Date.now } = {}) {
     return counts;
   }
 
-  return { track, find, setVote, results };
+  return { track, find, list, setVote, results };
 }
 
 module.exports = { createPollTracker, POLL_LIFETIME_MS };
