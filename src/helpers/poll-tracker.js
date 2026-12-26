@@ -10,18 +10,16 @@ function createPollTracker({ now = Date.now } = {}) {
   }
 
   // Both message IDs point to the same poll.
-  function track({ discordId, whatsappId, question, options }) {
+  function track({ options, ...details }) {
     removeExpired();
     const poll = {
-      discordId,
-      whatsappId,
-      question,
+      ...details,
       options: [...options],
       createdAt: now(),
       votes: { discord: new Map(), whatsapp: new Map() },
     };
-    polls.set(`discord:${discordId}`, poll);
-    polls.set(`whatsapp:${whatsappId}`, poll);
+    polls.set(`discord:${poll.discordId}`, poll);
+    polls.set(`whatsapp:${poll.whatsappId}`, poll);
     return poll;
   }
 

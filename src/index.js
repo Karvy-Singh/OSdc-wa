@@ -1,4 +1,5 @@
 const fs = require("node:fs");
+const { createPollTracker } = require("./helpers/poll-tracker");
 const path = require("node:path");
 const dotenv = require("dotenv");
 
@@ -217,7 +218,10 @@ discord.once("ready", () => {
   messageActionHandlers?.initializeDiscordPins();
 });
 
+const pollTracker = createPollTracker();
+
 const handleDiscordMessage = createDiscordMessageHandler({
+  pollTracker,
   discordGuildId: DISCORD_GUILD_ID,
   discordWebhookIds,
   discordToWhatsApp,
@@ -292,6 +296,7 @@ async function connectWhatsApp() {
   });
   if (discord.isReady()) await messageActionHandlers.initializeDiscordPins();
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
+    pollTracker,
     baileys,
     discord,
     webhooks,

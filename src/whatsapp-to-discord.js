@@ -55,6 +55,22 @@ function formatPoll(type, poll) {
   ].join("\n");
 }
 
+// Returns nothing when the poll does not fit Discord's limits.
+function toDiscordPoll(poll) {
+  const options = (poll?.options || []).map((option) => option?.optionName);
+  const fits = poll?.name && poll.name.length <= 300 &&
+    options.length >= 2 && options.length <= 10 &&
+    options.every((option) => option && option.length <= 55);
+  if (!fits) return;
+
+  return {
+    question: { text: poll.name },
+    answers: options.map((text) => ({ text })),
+    duration: 48,
+    allowMultiselect: poll.selectableOptionsCount !== 1,
+  };
+}
+
 function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map()) {
   let message = baileys.normalizeMessageContent(whatsappMessage.message);
   const isLottieSticker = Boolean(message?.lottieStickerMessage?.message);
@@ -179,6 +195,7 @@ function createWhatsAppMessageHandler({
   pushNames = new Map(),
   invalidateDiscordSenderContext = () => { },
   getContactAliases,
+  pollTracker,
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
     const rawChatId = whatsappMessage.key.remoteJid;
@@ -264,6 +281,7 @@ function createWhatsAppMessageHandler({
         : undefined;
       const files = await source.files();
 
+      const poll = quotedDiscordMessageId ? undefined : toDiscordPoll(body);
       let sentMessage;
       if (quotedDiscordMessageId) {
         const channel = await discord.channels.fetch(discordChannelId);
@@ -292,9 +310,18 @@ function createWhatsAppMessageHandler({
         sentMessage = await webhook.send({
           username: senderName.slice(0, 80),
           avatarURL,
-          content,
-          files,
+          ...(poll ? { poll } : { content, files }),
           allowedMentions: { parse: [] },
+        });
+      }
+
+      if (poll) {
+        pollTracker?.track({
+          discordId: sentMessage.id,
+          whatsappId: whatsappMessage.key.id,
+          channelId: discordChannelId,
+          question: poll.question.text,
+          options: poll.answers.map((answer) => answer.text),
         });
       }
 
@@ -315,3 +342,4 @@ function createWhatsAppMessageHandler({
 }
 
 module.exports = { createWhatsAppMessageHandler, readWhatsAppMessage };
+

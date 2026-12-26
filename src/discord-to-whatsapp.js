@@ -159,6 +159,7 @@ function createDiscordMessageHandler({
   getWhatsApp,
   messageMap,
   convertGif = gifToMp4,
+  pollTracker,
 }) {
   const lastSenderByChat = new Map();
   const senderGenerationByChat = new Map();
@@ -179,6 +180,7 @@ function createDiscordMessageHandler({
     if (payload.gif) payload = await toGifPlayback(payload);
     const sentMessage = await getWhatsApp().sendMessage(chatId, payload, options);
     messageMap.link(discordMessageId, chatId, { ...sentMessage, bridge });
+    return sentMessage;
   }
 
   async function sendSticker(chatId, discordMessageId, source, options) {
@@ -288,7 +290,14 @@ function createDiscordMessageHandler({
 
       if (sourceMessage.poll) {
         const poll = getPollPayload(sourceMessage.poll);
-        await sendMessage(chatId, message.id, poll, sendOptions, { part: "poll", revision });
+        const sent = await sendMessage(chatId, message.id, poll, sendOptions, { part: "poll", revision });
+        pollTracker?.track({
+          discordId: message.id,
+          whatsappId: sent.key.id,
+          channelId: message.channelId,
+          question: poll.poll.name,
+          options: poll.poll.values,
+        });
         forwarded = true;
       }
 
