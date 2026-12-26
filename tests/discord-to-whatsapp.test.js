@@ -862,3 +862,23 @@ test("failed Lottie downloads and renders leave the rest of a quoted message int
     assert.deepEqual([id, chat, sent.key.id], ["discord-1", "chat-a", "sent-" + (i + 1)]);
   });
 });
+
+test("forwards Discord polls as WhatsApp polls", async () => {
+  const { calls, handler } = createHarness();
+  await handler(discordMessage({
+    content: "",
+    cleanContent: "",
+    poll: {
+      question: { text: "Lunch?" },
+      answers: new Map([
+        [1, { text: "Pizza", emoji: null }],
+        [2, { text: "Rice", emoji: { id: null, name: "🍚" } }],
+      ]),
+      allowMultiselect: false,
+    },
+  }));
+
+  assert.deepEqual(calls.at(-1).payload, {
+    poll: { name: "Lunch?", values: ["Pizza", "🍚 Rice"], selectableCount: 1 },
+  });
+});
