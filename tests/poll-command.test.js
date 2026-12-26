@@ -1,0 +1,86 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { createDiscordMessageHandler } = require("../src/discord-to-whatsapp");
+const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
+const { createPollTracker } = require("../src/helpers/poll-tracker");
+
+function trackPoll() {
+  const pollTracker = createPollTracker();
+  pollTracker.track({
+    discordId: "d1",
+    whatsappId: "w1",
+    channelId: "c1",
+    question: "Lunch?",
+    options: ["Pizza", "Rice"],
+  });
+  return pollTracker;
+}
+
+const answers = new Map([[1, {
+  voters: { fetch: async () => new Map([["alice", {}]]) },
+}]]);
+const discord = {
+  channels: {
+    fetch: async () => ({ messages: { fetch: async () => ({ poll: { answers } }) } }),
+  },
+};
+
+test("answers the command on Discord without forwarding it", async () => {
+  const sent = [];
+  const replies = [];
+  const handler = createDiscordMessageHandler({
+    discordGuildId: "g1",
+    discordWebhookIds: new Set(),
+    discordToWhatsApp: new Map([["c1", "chat-a"]]),
+    getWhatsApp: () => ({ sendMessage: async (...args) => sent.push(args) }),
+    messageMap: { run: (id, work) => work() },
+    pollTracker: trackPoll(),
+  });
+
+  await handler({
+    id: "m1",
+    guildId: "g1",
+    channelId: "c1",
+    author: { id: "u1" },
+    client: discord,
+    content: "!poll results",
+    reference: { messageId: "d1" },
+    attachments: new Map(),
+    stickers: new Map(),
+    embeds: [],
+    reply: async (payload) => replies.push(payload),
+  });
+
+  assert.equal(sent.length, 0);
+  assert.match(replies[0].content, /Pizza: 1/);
+});
+
+test("answers the command on WhatsApp without forwarding it", async () => {
+  const sent = [];
+  const forwarded = [];
+  const handler = createWhatsAppMessageHandler({
+    baileys: {
+      normalizeMessageContent: (message) => message,
+      getContentType: (message) => Object.keys(message)[0],
+    },
+    discord,
+    webhooks: new Map([["c1", { send: async (payload) => forwarded.push(payload) }]]),
+    whatsapp: { sendMessage: async (...args) => sent.push(args) },
+    whatsappToDiscord: new Map([["chat-a", "c1"]]),
+    messageMap: { wasForwarded: () => false },
+    pollTracker: trackPoll(),
+  });
+
+  await handler({
+    key: { id: "m2", remoteJid: "chat-a", fromMe: false },
+    message: {
+      extendedTextMessage: {
+        text: "!poll results",
+        contextInfo: { stanzaId: "w1" },
+      },
+    },
+  });
+
+  assert.equal(forwarded.length, 0);
+  assert.match(sent[0][1].text, /Pizza: 1/);
+});

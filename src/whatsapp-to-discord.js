@@ -3,6 +3,7 @@ const {
   isGroupJid,
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
+const { isPollCommand, pollResultsText } = require("./helpers/poll-command");
 const { renderLottieGif } = require("./helpers/lottie");
 const { fingerprint } = require("./helpers/message-map");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -237,6 +238,22 @@ function createWhatsAppMessageHandler({
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
     if (!source) return;
     const { content, body } = source;
+
+    // The command is answered here and never forwarded.
+    if (pollTracker && isPollCommand(content)) {
+      try {
+        const text = await pollResultsText({
+          discord,
+          pollTracker,
+          platform: "whatsapp",
+          messageId: body?.contextInfo?.stanzaId,
+        });
+        await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
+      } catch (error) {
+        console.error("Could not send poll results to WhatsApp:", error.message);
+      }
+      return;
+    }
     invalidateDiscordSenderContext(chatId);
 
     try {

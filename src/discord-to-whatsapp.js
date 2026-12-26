@@ -1,4 +1,5 @@
 const { StickerFormatType } = require("discord.js");
+const { isPollCommand, pollResultsText } = require("./helpers/poll-command");
 const sharp = require("sharp");
 const { discordToWhatsAppMarkdown } = require("./helpers/markdown");
 const { gifToMp4 } = require("./helpers/gif");
@@ -239,6 +240,22 @@ function createDiscordMessageHandler({
 
     const chatId = discordToWhatsApp.get(message.channelId);
     if (!chatId || !getWhatsApp()) return;
+
+    // The command is answered here and never forwarded.
+    if (pollTracker && !forwardedMessage && isPollCommand(message.content)) {
+      try {
+        const content = await pollResultsText({
+          discord: message.client,
+          pollTracker,
+          platform: "discord",
+          messageId: message.reference?.messageId,
+        });
+        await message.reply({ content, allowedMentions: { parse: [] } });
+      } catch (error) {
+        console.error("Could not send poll results to Discord:", error.message);
+      }
+      return;
+    }
 
     try {
       const senderGeneration = senderGenerationByChat.get(chatId) || 0;
