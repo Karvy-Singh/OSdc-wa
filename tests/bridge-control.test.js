@@ -1,4 +1,9 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createBridgeMappings } = require("../src/helpers/bridge-mappings");
+const { createRoutingPolicy } = require("../src/helpers/routing");
 const http = require("node:http");
 const test = require("node:test");
 
@@ -49,11 +54,26 @@ function httpJson(port, method, requestPath, body) {
 }
 
 async function startControlHarness(t, overrides = {}) {
-  const whatsappToDiscord = new Map(overrides.initialMappings || []);
-  const discordToWhatsApp = new Map(
-    [...whatsappToDiscord].map(([chatId, channelId]) => [channelId, chatId])
-  );
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "osdc-control-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const ensuredWebhooks = [];
+  const bridgeMappings = createBridgeMappings({
+    configPath: path.join(directory, "bridge-config.json"),
+    readEnvironment: () => ({
+      BRIDGE_MAP: JSON.stringify(Object.fromEntries(overrides.initialMappings || [])),
+      DISCORD_WEBHOOK_URLS: JSON.stringify(Object.fromEntries(
+        (overrides.initialMappings || []).map(([, id]) => [id, `https://example.test/${id}`])
+      )),
+    }),
+    createChannelWebhook: async (channelId) => {
+      ensuredWebhooks.push(channelId);
+      return { channelId, url: `https://example.test/${channelId}` };
+    },
+    createWebhook: (url) => ({ id: url.split("/").pop(), url }),
+    onChange() {},
+    unlinkChannel() {},
+  });
+  const { whatsappToDiscord, discordToWhatsApp } = bridgeMappings;
   const pushNames = new Map();
   let groupFetchCount = 0;
 
@@ -75,7 +95,7 @@ async function startControlHarness(t, overrides = {}) {
   ];
 
   const controller = createBridgeController({
-    whatsappToDiscord,
+    bridgeMappings,
     getDiscordChannels: async () => channels,
     isDiscordReady: () => true,
     isWhatsAppConnected: () => true,
@@ -93,17 +113,6 @@ async function startControlHarness(t, overrides = {}) {
         for (const jid of [contact.id, contact.lid, contact.phoneNumber]) {
           if (jid) pushNames.set(jid, contact.notify);
         }
-      }
-    },
-    ensureWebhook: async (channelId) => {
-      ensuredWebhooks.push(channelId);
-    },
-    persistAndApply: (bridgeMap) => {
-      whatsappToDiscord.clear();
-      discordToWhatsApp.clear();
-      for (const [chatId, channelId] of Object.entries(bridgeMap)) {
-        whatsappToDiscord.set(chatId, channelId);
-        discordToWhatsApp.set(channelId, chatId);
       }
     },
     logger: { log: () => {}, error: () => {} },
@@ -371,11 +380,32 @@ test("control API maps discovered contacts without invoking group fetch and reje
   assert.deepEqual(removed.body, { chatId: "15551234567@s.whatsapp.net" });
 });
 
+test("removing one channel keeps the other mapping for the same contact", async (t) => {
+  const { controller, port, whatsappToDiscord } = await startControlHarness(t);
+  const chatId = "15551234567@s.whatsapp.net";
+  controller.rememberContacts([{ id: chatId, name: "Alice" }]);
+  const channels = ["222222222222222222", "333333333333333333"];
+  for (const channelId of channels) {
+    const added = await httpJson(port, "POST", "/v1/mappings", { chatId, channelId });
+    assert.equal(added.statusCode, 201);
+  }
+  const state = await httpJson(port, "GET", "/v1/state");
+  assert.deepEqual(
+    state.body.mappings.map(({ channelId, contactName }) => [channelId, contactName]),
+    channels.map((id) => [id, "Alice"])
+  );
+  const removed = await httpJson(
+    port, "DELETE", `/v1/mappings/${encodeURIComponent(chatId)}/${channels[0]}`
+  );
+  assert.equal(removed.statusCode, 200);
+  assert.deepEqual(whatsappToDiscord.get(chatId), [channels[1]]);
+});
+
 test("contact mappings route two-way messages, edits, reactions, and pins without group participant logic", async () => {
   const contactJid = "15551234567@s.whatsapp.net";
   const contactLid = "105252938350827@lid";
   const channelId = "222222222222222222";
-  const whatsappToDiscord = new Map([[contactJid, channelId]]);
+  const whatsappToDiscord = new Map([[contactJid, [channelId]]]);
   const discordToWhatsApp = new Map([[channelId, contactJid]]);
   const messageMap = createMessageMap();
   const pushNames = new Map([[contactJid, "Alice"]]);
@@ -438,7 +468,9 @@ test("contact mappings route two-way messages, edits, reactions, and pins withou
     getContentType: (message) => Object.keys(message || {})[0],
   };
 
+  const routing = createRoutingPolicy({ discordToWhatsApp });
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
+    routing,
     baileys,
     discord,
     webhooks: new Map([[channelId, webhook]]),
@@ -448,6 +480,7 @@ test("contact mappings route two-way messages, edits, reactions, and pins withou
     pushNames,
   });
   const handleDiscordMessage = createDiscordMessageHandler({
+    routing,
     discordGuildId: "guild-1",
     discordWebhookIds: new Set(["bridge-webhook"]),
     discordToWhatsApp,
@@ -455,6 +488,8 @@ test("contact mappings route two-way messages, edits, reactions, and pins withou
     messageMap,
   });
   const actions = createMessageActionHandlers({
+    routing,
+    discordToWhatsApp,
     baileys,
     discord,
     discordGuildId: "guild-1",
@@ -570,7 +605,7 @@ test("routes LID-only events and message actions through discovered PN/LID alias
   const channelId = "222222222222222222";
   const bobChannelId = "333333333333333333";
 
-  const { controller, pushNames, whatsappToDiscord } =
+  const { controller, pushNames, whatsappToDiscord, discordToWhatsApp } =
     await startControlHarness(t, {
       initialMappings: [
         [contactJid, channelId],
@@ -672,7 +707,9 @@ test("routes LID-only events and message actions through discovered PN/LID alias
     getContentType: (message) => Object.keys(message || {})[0],
   };
 
+  const routing = createRoutingPolicy({ discordToWhatsApp });
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
+    routing,
     baileys,
     discord,
     webhooks: new Map([
@@ -686,6 +723,8 @@ test("routes LID-only events and message actions through discovered PN/LID alias
     getContactAliases: controller.getContactAliases,
   });
   const actions = createMessageActionHandlers({
+    routing,
+    discordToWhatsApp,
     baileys,
     discord,
     discordGuildId: "guild-1",
@@ -751,7 +790,7 @@ test("routes LID-only events and message actions through discovered PN/LID alias
   await actions.handleDiscordReactionAdd(
     {
       emoji: { id: null, name: "🔥" },
-      message: { id: "discord-1", guildId: "guild-1" },
+      message: { id: "discord-1", guildId: "guild-1", channelId },
     },
     { id: "user-1", bot: false }
   );

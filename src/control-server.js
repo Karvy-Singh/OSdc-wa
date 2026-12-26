@@ -33,6 +33,16 @@ async function readJson(request) {
   }
 }
 
+function decodeMappingPart(part) {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    const error = new Error("Mapping path must use valid URL encoding");
+    error.statusCode = 400;
+    throw error;
+  }
+}
+
 function createControlServer({ addMapping, getState, removeMapping }) {
   return http.createServer(async (request, response) => {
     try {
@@ -44,17 +54,23 @@ function createControlServer({ addMapping, getState, removeMapping }) {
       }
 
       if (request.method === "POST" && url.pathname === "/v1/mappings") {
-        const { chatId, channelId } = await readJson(request);
+        const body = await readJson(request);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(response, 400, { error: "Request body must be a JSON object" });
+          return;
+        }
+        const { chatId, channelId } = body;
         sendJson(response, 201, await addMapping({ chatId, channelId }));
         return;
       }
 
-      if (
-        request.method === "DELETE" &&
-        url.pathname.startsWith("/v1/mappings/")
-      ) {
-        const chatId = decodeURIComponent(url.pathname.slice(13));
-        sendJson(response, 200, await removeMapping(chatId));
+      const mappingPath = /^\/v1\/mappings\/([^/]+)(?:\/([^/]+))?$/.exec(url.pathname);
+      if (request.method === "DELETE" && mappingPath) {
+        const chatId = decodeMappingPart(mappingPath[1]);
+        const result = mappingPath[2]
+          ? await removeMapping(chatId, decodeMappingPart(mappingPath[2]))
+          : await removeMapping(chatId);
+        sendJson(response, 200, result);
         return;
       }
 

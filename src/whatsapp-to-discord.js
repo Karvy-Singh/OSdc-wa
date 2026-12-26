@@ -1,10 +1,10 @@
 const {
-  isContactJid,
   isGroupJid,
+  normalizeContactJid,
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
-const { renderLottieGif } = require("./helpers/lottie");
 const { fingerprint } = require("./helpers/message-map");
+const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
 const { renderWebpSticker } = require("./helpers/sticker");
 
@@ -149,26 +149,28 @@ function createWhatsAppMessageHandler({
   webhooks,
   whatsapp,
   whatsappToDiscord,
+  routing,
   messageMap,
   pushNames = new Map(),
   invalidateDiscordSenderContext = () => { },
   getContactAliases,
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
-    const rawChatId = whatsappMessage.key.remoteJid;
+    const { remoteJid: rawChatId, id: whatsappMessageId } = whatsappMessage.key;
     const chatId = resolveMappedChatId(
       whatsappToDiscord,
       whatsappMessage.key,
       getContactAliases
     );
-    const discordChannelId = chatId ? whatsappToDiscord.get(chatId) : undefined;
-    if (!discordChannelId) return;
-    const webhook = webhooks.get(discordChannelId);
-    if (!webhook) return;
+    if (!chatId || messageMap.isRevoked(chatId, whatsappMessageId)) return;
+    const mappedDestinations = (whatsappToDiscord.get(chatId) || [])
+      .map((channelId) => ({ channelId, webhook: webhooks.get(channelId) }))
+      .filter(({ webhook }) => webhook);
+    if (!mappedDestinations.length) return;
 
     const isGroupChat =
       isGroupJid(rawChatId) ||
-      (!isContactJid(rawChatId) && Boolean(whatsappMessage.key.participant));
+      (!normalizeContactJid(rawChatId) && Boolean(whatsappMessage.key.participant));
 
     if (whatsappMessage.pushName) {
       const senderJids = isGroupChat
@@ -185,18 +187,23 @@ function createWhatsAppMessageHandler({
       }
     }
 
-    if (messageMap.wasForwarded(chatId, whatsappMessage.key.id)) return;
     if (whatsappMessage.key.fromMe) {
-      invalidateDiscordSenderContext(chatId);
+      if (!messageMap.wasForwarded(chatId, whatsappMessageId)) {
+        invalidateDiscordSenderContext(chatId);
+      }
       return;
     }
 
+    const destinations = mappedDestinations.filter(({ channelId }) =>
+      routing.toDiscord(chatId, channelId)
+    );
+    if (!destinations.length) return;
+
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
     if (!source) return;
-    const { content, body } = source;
-    invalidateDiscordSenderContext(chatId);
+    const { body, content } = source;
 
-    try {
+    const preparePayload = async () => {
       const contactAliases = !isGroupChat
         ? getContactAliases?.(rawChatId) || []
         : [];
@@ -225,10 +232,6 @@ function createWhatsAppMessageHandler({
         aliasPushName ||
         senderId.split("@")[0] ||
         "Unknown";
-      const quotedDiscordMessageId = messageMap.getDiscordMessageId(
-        chatId,
-        body?.contextInfo?.stanzaId
-      );
       const avatarURL = await whatsapp
         .profilePictureUrl(senderId, "image")
         .catch(() => undefined);
@@ -236,55 +239,86 @@ function createWhatsAppMessageHandler({
       const timestamp = Number.isFinite(messageTimestamp) && messageTimestamp > 0
         ? new Date(messageTimestamp * 1000).toISOString()
         : undefined;
-      const files = await source.files();
 
-      let sentMessage;
-      if (quotedDiscordMessageId) {
-        const channel = await discord.channels.fetch(discordChannelId);
-        if (!channel?.isTextBased() || !channel.isSendable()) return;
+      return { senderName, avatarURL, timestamp, files: await source.files() };
+    };
 
-        sentMessage = await channel.send({
-          embeds: [{
-            color: 0x25d366,
-            author: {
-              name: senderName,
-              icon_url: avatarURL,
-            },
-            description: content,
-            footer: { text: "Reply from WhatsApp" },
-            timestamp,
-          }],
-          files,
-          reply: quotedDiscordMessageId
-            ? {
+    let preparedPayload;
+    async function sendCopy(channelId, webhook) {
+      if (!preparedPayload) {
+        invalidateDiscordSenderContext(chatId);
+        preparedPayload = preparePayload();
+      }
+      const getCurrentWebhook = () => {
+        if (messageMap.isRevoked(chatId, whatsappMessageId) ||
+            !routing.toDiscord(chatId, channelId)) return;
+        const currentWebhook = webhooks.get(channelId);
+        if (currentWebhook === webhook || (webhook.url && webhook.url === currentWebhook?.url)) {
+          return currentWebhook;
+        }
+      };
+
+      try {
+        const { senderName, avatarURL, timestamp, files } = await preparedPayload;
+        const currentWebhook = getCurrentWebhook();
+        if (!currentWebhook) return;
+
+        const quotedWhatsAppMessageId = body?.contextInfo?.stanzaId;
+        const quotedDiscordMessageId = quotedWhatsAppMessageId &&
+          messageMap.getDiscordMessageId(chatId, quotedWhatsAppMessageId, channelId);
+        let sentMessage;
+        if (quotedDiscordMessageId) {
+          const channel = await discord.channels.fetch(channelId);
+          if (!getCurrentWebhook()) return;
+          if (!channel?.isTextBased() || !channel.isSendable()) return;
+
+          sentMessage = await channel.send({
+            embeds: [{
+              color: 0x25d366,
+              author: {
+                name: senderName,
+                icon_url: avatarURL,
+              },
+              description: content,
+              footer: { text: "Reply from WhatsApp" },
+              timestamp,
+            }],
+            files,
+            reply: {
               messageReference: quotedDiscordMessageId,
               failIfNotExists: false,
-            }
-            : undefined,
-        });
-      } else {
-        sentMessage = await webhook.send({
-          username: senderName.slice(0, 80),
-          avatarURL,
-          content,
-          files,
-          allowedMentions: { parse: [] },
-        });
-      }
+            },
+          });
+        } else {
+          sentMessage = await currentWebhook.send({
+            username: senderName.slice(0, 80),
+            avatarURL,
+            content,
+            files,
+            allowedMentions: { parse: [] },
+          });
+        }
 
-      messageMap.link(sentMessage.id, chatId, {
-        ...whatsappMessage,
-        bridge: {
-          channelId: discordChannelId,
-          reply: Boolean(quotedDiscordMessageId),
-          digest: fingerprint(content),
-          media: source.hasMedia ? source.mediaId || "unknown" : null,
-          revision: messageTimestamp * 1000 || 0,
-        },
-      });
-    } catch (error) {
-      console.error("WhatsApp -> Discord failed:", error);
+        if (messageMap.isRevoked(chatId, whatsappMessageId) || routing.toDiscord(chatId, channelId)) {
+          messageMap.link(sentMessage.id, chatId, {
+            ...whatsappMessage,
+            bridge: {
+              channelId,
+              reply: Boolean(quotedDiscordMessageId),
+              digest: fingerprint(content),
+              media: source.hasMedia ? source.mediaId || "unknown" : null,
+              revision: Number(whatsappMessage.messageTimestamp) * 1000 || 0,
+            },
+          }, channelId);
+        }
+      } catch (error) {
+        console.error(`WhatsApp -> Discord failed for channel ${channelId}:`, error);
+      }
     }
+
+    await Promise.all(destinations.map(({ channelId, webhook }) =>
+      messageMap.deliverOnce(chatId, whatsappMessageId, channelId, () => sendCopy(channelId, webhook))
+    ));
   };
 }
 
