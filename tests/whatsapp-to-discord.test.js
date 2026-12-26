@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const sharp = require("sharp");
 
+const { createMessageMap } = require("../src/helpers/message-map");
 const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
 function createHarness() {
@@ -29,15 +30,9 @@ function createHarness() {
       return Buffer.from("media");
     },
   };
-  const messageMap = {
-    getDiscordMessageId(chatId, id) {
-      return chatId === "chat-a" && id === "quoted-wa" ? "quoted-discord" : undefined;
-    },
-    link(...args) {
-      links.push(args);
-    },
-  };
-  
+  const messageMap = createMessageMap();
+  messageMap.link("quoted-discord", "chat-a", { key: { remoteJid: "chat-a", id: "quoted-wa" } });
+  messageMap.link = (...args) => links.push(args);
   const handler = createWhatsAppMessageHandler({
     baileys,
     discord: { channels: { fetch: async () => channel } },
@@ -98,7 +93,9 @@ test("forwards converted text through the webhook with sender identity and safe 
     files: [],
     allowedMentions: { parse: [] },
   }]);
-  assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming]);
+  const [discordId, chatId, { bridge, ...message }] = links[0];
+  assert.deepEqual([discordId, chatId, message], ["webhook-1", "chat-a", incoming]);
+  assert.equal(bridge.channelId, "channel-a");
   assert.deepEqual(invalidatedChats, ["chat-a"]);
 });
 
@@ -122,7 +119,7 @@ test("routes each WhatsApp chat through its channel webhook", async () => {
       ["chat-a", "channel-a"],
       ["chat-b", "channel-b"],
     ]),
-    messageMap: { getDiscordMessageId: () => undefined, link: () => {} },
+    messageMap: createMessageMap(),
   });
 
   await handler(whatsappMessage(
@@ -266,7 +263,7 @@ test("continues without an avatar when profile lookup fails", async () => {
     } }]]),
     whatsapp: { profilePictureUrl: async () => { throw new Error("private"); } },
     whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
-    messageMap: { getDiscordMessageId: () => undefined, link: () => {} },
+    messageMap: createMessageMap(),
   });
 
   await handler(whatsappMessage({ conversation: "hello" }));
@@ -292,7 +289,7 @@ test("converts a static WhatsApp WebP sticker to a Discord PNG", async () => {
     } }]]),
     whatsapp: { profilePictureUrl: async () => undefined },
     whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
-    messageMap: { getDiscordMessageId: () => undefined, link: () => {} },
+    messageMap: createMessageMap(),
   });
 
   await harness.handler(whatsappMessage({
@@ -325,7 +322,7 @@ test("uses the thumbnail when a WhatsApp Lottie sticker cannot render", async ()
     } }]]),
     whatsapp: { profilePictureUrl: async () => undefined },
     whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
-    messageMap: { getDiscordMessageId: () => undefined, link: () => {} },
+    messageMap: createMessageMap(),
   });
   const originalError = console.error;
   console.error = () => {};
@@ -362,7 +359,9 @@ test("forwards a single contact with phone and email", async () => {
   assert.equal(webhookCalls.length, 1);
   assert.equal(webhookCalls[0].content,
     "Contact: Ali Khan\nPhone: +9253454353545\nEmail: ali@example.com");
-  assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming]);
+  const [discordId, chatId, { bridge, ...message }] = links[0];
+  assert.deepEqual([discordId, chatId, message], ["webhook-1", "chat-a", incoming]);
+  assert.equal(bridge.channelId, "channel-a");
 });
 
 test("forwards all contacts in an array", async () => {
@@ -403,7 +402,6 @@ test("forwards a quoted contact as a reply", async () => {
   assert.equal(channelCalls[0].embeds[0].description, "Contact: Ali\nPhone: 123");
   assert.equal(channelCalls[0].reply.messageReference, "quoted-discord");
 });
-
 test("forwards WhatsApp polls and poll results as text", async () => {
   const { handler, webhookCalls } = createHarness();
   await handler(whatsappMessage({
@@ -418,7 +416,7 @@ test("forwards WhatsApp polls and poll results as text", async () => {
       name: "Lunch?",
       pollVotes: [{ optionName: "Pizza", optionVoteCount: 2 }],
     },
-  }));
+  }, { key: { id: "wa-2" } }));
 
   assert.deepEqual(webhookCalls.map((call) => call.content), [
     "📊 Poll (choose one): Lunch?\n- Pizza\n- Rice",
