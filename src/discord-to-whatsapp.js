@@ -1,4 +1,5 @@
 const { StickerFormatType } = require("discord.js");
+const { isPollCommand, pollResultsText } = require("./helpers/poll-command");
 const sharp = require("sharp");
 const { discordToWhatsAppMarkdown } = require("./helpers/markdown");
 const { gifToMp4 } = require("./helpers/gif");
@@ -108,6 +109,23 @@ function attachmentPayload({ contentType, url, name }) {
   return { document: media, mimetype, fileName: name || "attachment" };
 }
 
+function getPollPayload(poll) {
+  const values = [...poll.answers.values()].map((answer) => {
+    // Custom Discord emoji have an id and cannot be shown in WhatsApp text.
+    const emoji = answer.emoji && !answer.emoji.id ? answer.emoji.name : "";
+    return [emoji, answer.text].filter(Boolean).join(" ") || answer.emoji?.name;
+  });
+
+  return {
+    poll: {
+      name: poll.question.text,
+      values,
+      // 0 lets WhatsApp users pick any number of options.
+      selectableCount: poll.allowMultiselect ? 0 : 1,
+    },
+  };
+}
+
 function isMissingMessage(error) {
   return (error.output?.statusCode ?? error.statusCode ?? error.status) === 404;
 }
@@ -143,6 +161,7 @@ function createDiscordMessageHandler({
   getWhatsApp,
   messageMap,
   convertGif = gifToMp4,
+  pollTracker,
 }) {
   const lastSenderByChat = new Map();
   const senderGenerationByChat = new Map();
@@ -169,7 +188,7 @@ function createDiscordMessageHandler({
     if (discordToWhatsApp.get(channelId) === chatId) {
       messageMap.link(id, chatId, { ...sentMessage, bridge }, channelId);
     }
-    return true;
+    return sentMessage;
   }
 
   async function sendSticker(chatId, message, { url, format }, options) {
@@ -224,12 +243,28 @@ function createDiscordMessageHandler({
     const forwardedMessage = message.messageSnapshots?.values().next().value;
     const sourceMessage = forwardedMessage || message;
     const { customEmojis, content, media } = getContent(sourceMessage);
-    if (!sourceMessage.content && !media.size && !sourceMessage.stickers.size) return;
+    if (!sourceMessage.content && !media.size && !sourceMessage.stickers.size && !sourceMessage.poll) return;
 
     const chatId = discordToWhatsApp.get(message.channelId);
     if (!chatId || !getWhatsApp()) return;
     await routing.refreshGroup(chatId);
     if (!routing.toWhatsApp(chatId, message.channelId)) return;
+
+    // The command is answered here and never forwarded.
+    if (pollTracker && !forwardedMessage && isPollCommand(message.content)) {
+      try {
+        const content = await pollResultsText({
+          discord: message.client,
+          pollTracker,
+          platform: "discord",
+          messageId: message.reference?.messageId,
+        });
+        await message.reply({ content, allowedMentions: { parse: [] } });
+      } catch (error) {
+        console.error("Could not send poll results to Discord:", error.message);
+      }
+      return;
+    }
 
     try {
       const senderGeneration = senderGenerationByChat.get(chatId) || 0;
@@ -274,6 +309,23 @@ function createDiscordMessageHandler({
           forwarded = await sendSticker(chatId, message, sticker, sendOptions) || forwarded;
         } catch (error) {
           console.error(`Could not forward Discord sticker ${sticker.name}:`, error);
+        }
+      }
+
+      if (sourceMessage.poll) {
+        const poll = getPollPayload(sourceMessage.poll);
+        const sent = await sendMessage(chatId, message, poll, sendOptions, { part: "poll", revision });
+        if (sent) {
+          pollTracker?.track({
+            discordId: message.id,
+            whatsappId: sent.key.id,
+            channelId: message.channelId,
+            question: poll.poll.name,
+            secret: sent.message?.messageContextInfo?.messageSecret,
+            createdByBridge: true,
+            options: poll.poll.values,
+          });
+          forwarded = true;
         }
       }
 
@@ -361,7 +413,7 @@ function createDiscordMessageHandler({
 
     for (const output of outputs) {
       const { part } = output.bridge;
-      if (part === "sticker" || (part === "text" ? text : media.has(part))) continue;
+      if (part === "sticker" || part === "poll" || (part === "text" ? text : media.has(part))) continue;
       if (part.startsWith("file:") && !next.hasFiles) continue;
       if (part.startsWith("embed:") && !next.hasEmbeds) continue;
       if (!output.missing) {

@@ -3,6 +3,7 @@ const {
   normalizeContactJid,
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
+const { isPollCommand, pollResultsText } = require("./helpers/poll-command");
 const { fingerprint } = require("./helpers/message-map");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -36,11 +37,50 @@ function formatContactCard(contact) {
   ].join("\n");
 }
 
+function formatPoll(type, poll) {
+  const isResult = type.startsWith("pollResultSnapshotMessage");
+  const options = (isResult ? poll?.pollVotes : poll?.options) || [];
+  const lines = options
+    .filter((option) => option?.optionName)
+    .map((option) => isResult
+      ? `- ${option.optionName}: ${Number(option.optionVoteCount || 0)}`
+      : `- ${option.optionName}`);
+  const title = isResult ? "Poll results" : "Poll";
+  const choice = !isResult && poll?.selectableOptionsCount === 1
+    ? " (choose one)"
+    : "";
+
+  return [
+    `📊 ${title}${choice}: ${poll?.name || "Untitled"}`,
+    ...(lines.length ? lines : ["Options unavailable"]),
+  ].join("\n");
+}
+
+// Returns nothing when the poll does not fit Discord's limits.
+function toDiscordPoll(poll) {
+  const options = (poll?.options || []).map((option) => option?.optionName);
+  const fits = poll?.name && poll.name.length <= 300 &&
+    options.length >= 2 && options.length <= 10 &&
+    options.every((option) => option && option.length <= 55);
+  if (!fits) return;
+
+  return {
+    question: { text: poll.name },
+    answers: options.map((text) => ({ text })),
+    duration: 48,
+    allowMultiselect: poll.selectableOptionsCount !== 1,
+  };
+}
+
 function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map()) {
   let message = baileys.normalizeMessageContent(whatsappMessage.message);
   const isLottieSticker = Boolean(message?.lottieStickerMessage?.message);
   if (isLottieSticker) {
     message = baileys.normalizeMessageContent(message.lottieStickerMessage.message);
+  }
+  // Version 4 polls are wrapped in one more message layer.
+  if (message?.pollCreationMessageV4?.message) {
+    message = baileys.normalizeMessageContent(message.pollCreationMessageV4.message);
   }
   if (message?.reactionMessage || message?.encReactionMessage) return;
   const type = baileys.getContentType(message);
@@ -55,6 +95,9 @@ function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map()) {
       ? [body]
       : Array.isArray(body?.contacts) ? body.contacts : [];
     content = contacts.map(formatContactCard).join("\n\n") || "Contact card unavailable";
+  }
+  if (/^poll(CreationMessage|ResultSnapshotMessage)/.test(type)) {
+    content = formatPoll(type, body);
   }
   for (const mentionedJid of body?.contextInfo?.mentionedJid || []) {
     const pushName = pushNames.get(mentionedJid);
@@ -154,6 +197,7 @@ function createWhatsAppMessageHandler({
   pushNames = new Map(),
   invalidateDiscordSenderContext = () => { },
   getContactAliases,
+  pollTracker,
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
     const { remoteJid: rawChatId, id: whatsappMessageId } = whatsappMessage.key;
@@ -202,6 +246,24 @@ function createWhatsAppMessageHandler({
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
     if (!source) return;
     const { body, content } = source;
+
+    // The command is answered here and never forwarded.
+    if (pollTracker && isPollCommand(content)) {
+      // Do not post in a group where the bridge may not send.
+      if (!destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
+      try {
+        const text = await pollResultsText({
+          discord,
+          pollTracker,
+          platform: "whatsapp",
+          messageId: body?.contextInfo?.stanzaId,
+        });
+        await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
+      } catch (error) {
+        console.error("Could not send poll results to WhatsApp:", error.message);
+      }
+      return;
+    }
 
     const preparePayload = async () => {
       const contactAliases = !isGroupChat
@@ -266,6 +328,7 @@ function createWhatsAppMessageHandler({
         const quotedWhatsAppMessageId = body?.contextInfo?.stanzaId;
         const quotedDiscordMessageId = quotedWhatsAppMessageId &&
           messageMap.getDiscordMessageId(chatId, quotedWhatsAppMessageId, channelId);
+        const poll = quotedDiscordMessageId ? undefined : toDiscordPoll(body);
         let sentMessage;
         if (quotedDiscordMessageId) {
           const channel = await discord.channels.fetch(channelId);
@@ -293,9 +356,27 @@ function createWhatsAppMessageHandler({
           sentMessage = await currentWebhook.send({
             username: senderName.slice(0, 80),
             avatarURL,
-            content,
-            files,
+            ...(poll ? { poll } : { content, files }),
             allowedMentions: { parse: [] },
+          });
+        }
+
+        if (poll) {
+          pollTracker?.track({
+            discordId: sentMessage.id,
+            whatsappId: whatsappMessageId,
+            channelId,
+            question: poll.question.text,
+            secret: whatsappMessage.message?.messageContextInfo?.messageSecret ??
+              baileys.normalizeMessageContent(whatsappMessage.message)
+                ?.messageContextInfo?.messageSecret,
+            creatorJids: [
+              whatsappMessage.key.participant,
+              whatsappMessage.key.participantAlt,
+              whatsappMessage.key.remoteJid,
+              whatsappMessage.key.remoteJidAlt,
+            ],
+            options: poll.answers.map((answer) => answer.text),
           });
         }
 
@@ -323,3 +404,4 @@ function createWhatsAppMessageHandler({
 }
 
 module.exports = { createWhatsAppMessageHandler, readWhatsAppMessage };
+

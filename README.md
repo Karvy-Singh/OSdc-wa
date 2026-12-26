@@ -35,6 +35,7 @@ as the name and about of the repo suggests, but it **works on any discord server
 - Discord custom emoji and non-Lottie stickers converted to WhatsApp stickers
 - Loop prevention for messages and actions created by the bridge
 - Persistent WhatsApp linked-device authentication between restarts
+- Polls in both directions, with votes from both platforms counted together
 
 Few Snippets of how it looks:
 
@@ -283,6 +284,12 @@ from Discord therefore replaces the previous one.
 - **Group-only features:** Group metadata and participant-specific behavior
   (such as `participantCount` and group participant resolution) apply only to
   `@g.us` groups and are not applied to one-to-one contact chats.
+
+Polls are bridged both ways and counted as one poll. Reply to a poll with
+`!poll results` to see the totals. Polls are tracked in memory for 48 hours, so
+they are forgotten on restart. WhatsApp polls with more than 10 options, or an
+option over 55 characters, arrive on Discord as text. Someone who votes on both
+platforms is counted twice.
 
 ## Running continuously
 

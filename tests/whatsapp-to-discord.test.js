@@ -487,6 +487,43 @@ test("forwards a quoted contact as a reply", async () => {
   assert.equal(channelCalls[0].embeds[0].description, "Contact: Ali\nPhone: 123");
   assert.equal(channelCalls[0].reply.messageReference, "quoted-discord");
 });
+test("forwards WhatsApp polls natively and results as text", async () => {
+  const { handler, webhookCalls } = createHarness();
+  await handler(whatsappMessage({
+    pollCreationMessageV3: {
+      name: "Lunch?",
+      options: [{ optionName: "Pizza" }, { optionName: "Rice" }],
+      selectableOptionsCount: 1,
+    },
+  }));
+  await handler(whatsappMessage({
+    pollResultSnapshotMessage: {
+      name: "Lunch?",
+      pollVotes: [{ optionName: "Pizza", optionVoteCount: 2 }],
+    },
+  }, { key: { id: "wa-2" } }));
+
+  assert.deepEqual(webhookCalls[0].poll, {
+    question: { text: "Lunch?" },
+    answers: [{ text: "Pizza" }, { text: "Rice" }],
+    duration: 48,
+    allowMultiselect: false,
+  });
+  assert.equal(webhookCalls[1].content, "📊 Poll results: Lunch?\n- Pizza: 2");
+});
+
+test("keeps polls that are too large for Discord as text", async () => {
+  const { handler, webhookCalls } = createHarness();
+  await handler(whatsappMessage({
+    pollCreationMessage: {
+      name: "Long",
+      options: [{ optionName: "a".repeat(56) }, { optionName: "b" }],
+    },
+  }));
+
+  assert.equal(webhookCalls[0].poll, undefined);
+  assert.match(webhookCalls[0].content, /Poll: Long/);
+});
 
 test("fans out distinct destinations, shares media preparation, and routes quotes locally", async () => {
   const harness = createHarness();

@@ -1,4 +1,8 @@
 const fs = require("node:fs");
+const { supportPollV6 } = require("./helpers/poll-v6");
+const { recordWhatsAppVote } = require("./helpers/whatsapp-votes");
+const { createPollTracker } = require("./helpers/poll-tracker");
+const { startDiscordVoteSync } = require("./helpers/discord-votes");
 const path = require("node:path");
 const dotenv = require("dotenv");
 
@@ -159,7 +163,11 @@ discord.once("ready", () => {
   messageActionHandlers?.initializeDiscordPins();
 });
 
+const pollTracker = createPollTracker();
+startDiscordVoteSync(discord, pollTracker);
+
 const handleDiscordMessage = createDiscordMessageHandler({
+  pollTracker,
   routing,
   discordGuildId: DISCORD_GUILD_ID,
   discordWebhookIds,
@@ -238,6 +246,7 @@ async function connectWhatsApp() {
     whatsappToDiscord,
   });
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
+    pollTracker,
     routing,
     getContactAliases: bridgeController.getContactAliases,
     baileys,
@@ -307,6 +316,7 @@ async function connectWhatsApp() {
     if (socket !== whatsapp) return;
     for (const message of messages) {
       bridgeController.rememberDirectMessageContact(message);
+      recordWhatsAppVote({ baileys, pollTracker, message, me: whatsapp.user });
     }
     let previous;
     return Promise.all(messages.map((message) => {
@@ -350,6 +360,7 @@ async function connectWhatsApp() {
 
 async function main() {
   baileys = await import("@whiskeysockets/baileys");
+  supportPollV6(baileys.proto);
   const controlServer = createControlServer({
     addMapping: bridgeController.addMapping,
     getState: bridgeController.getControlState,
