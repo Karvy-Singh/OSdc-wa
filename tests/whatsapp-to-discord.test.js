@@ -402,3 +402,24 @@ test("forwards a quoted contact as a reply", async () => {
   assert.equal(channelCalls[0].embeds[0].description, "Contact: Ali\nPhone: 123");
   assert.equal(channelCalls[0].reply.messageReference, "quoted-discord");
 });
+test("forwards WhatsApp polls and poll results as text", async () => {
+  const { handler, webhookCalls } = createHarness();
+  await handler(whatsappMessage({
+    pollCreationMessageV3: {
+      name: "Lunch?",
+      options: [{ optionName: "Pizza" }, { optionName: "Rice" }],
+      selectableOptionsCount: 1,
+    },
+  }));
+  await handler(whatsappMessage({
+    pollResultSnapshotMessage: {
+      name: "Lunch?",
+      pollVotes: [{ optionName: "Pizza", optionVoteCount: 2 }],
+    },
+  }, { key: { id: "wa-2" } }));
+
+  assert.deepEqual(webhookCalls.map((call) => call.content), [
+    "📊 Poll (choose one): Lunch?\n- Pizza\n- Rice",
+    "📊 Poll results: Lunch?\n- Pizza: 2",
+  ]);
+});
