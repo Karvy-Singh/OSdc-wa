@@ -1,11 +1,10 @@
 const SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const PAGE_SIZE = 100;
 
-async function fetchDiscordVotes(discord, poll) {
-  const channel = await discord.channels.fetch(poll.channelId);
+async function addMirrorVotes(discord, { channelId, discordId }, votes) {
+  const channel = await discord.channels.fetch(channelId);
   // force skips the cache so that the answers are current.
-  const message = await channel.messages.fetch({ message: poll.discordId, force: true });
-  const votes = new Map();
+  const message = await channel.messages.fetch({ message: discordId, force: true });
   const answers = [...message.poll.answers.values()];
 
   for (const [index, answer] of answers.entries()) {
@@ -19,6 +18,14 @@ async function fetchDiscordVotes(discord, poll) {
         after = userId;
       }
     } while (page.size === PAGE_SIZE);
+  }
+}
+
+// A person who votes on two copies of a poll counts once per option.
+async function fetchDiscordVotes(discord, poll) {
+  const votes = new Map();
+  for (const mirror of poll.mirrors) {
+    await addMirrorVotes(discord, mirror, votes);
   }
   return votes;
 }

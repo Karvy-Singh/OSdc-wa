@@ -3,11 +3,12 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { createMessageMap } = require("../src/helpers/message-map");
 const { StickerFormatType } = require("discord.js");
 const sharp = require("sharp");
 
 const { createDiscordMessageHandler } = require("../src/discord-to-whatsapp");
+const { createMessageMap } = require("../src/helpers/message-map");
+const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
 function createHarness(overrides = {}) {
   const calls = [];
@@ -25,16 +26,18 @@ function createHarness(overrides = {}) {
     },
   };
   const messageMap = createMessageMap();
-  messageMap.link("reply-target", "chat-a", quoted);
+  messageMap.link("reply-target", "chat-a", quoted, "channel-a");
   const link = messageMap.link;
   messageMap.link = (...args) => {
     links.push(args);
     link(...args);
   };
+  const discordToWhatsApp = overrides.discordToWhatsApp || new Map([["channel-a", "chat-a"]]);
   const handler = createDiscordMessageHandler({
     discordGuildId: "guild-a",
     discordWebhookIds: new Set(["bridge-webhook"]),
-    discordToWhatsApp: new Map([["channel-a", "chat-a"]]),
+    discordToWhatsApp,
+    routing: { refreshGroup() {}, toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId },
     getWhatsApp: () => whatsapp,
     messageMap,
     ...overrides,
@@ -59,8 +62,11 @@ function discordMessage(overrides = {}) {
   };
 }
 
-test("ignores bridge messages, other guilds, empty messages, unmapped channels, and disconnects", async () => {
-  const { calls, handler } = createHarness();
+test("ignores bridge messages, other guilds, empty messages, unmapped channels, and disconnects", async (t) => {
+  const refreshGroup = t.mock.fn();
+  const { calls, handler } = createHarness({
+    routing: { refreshGroup, toWhatsApp: () => true },
+  });
   await handler(discordMessage({
     author: { id: "bridge-bot", bot: true },
     client: { user: { id: "bridge-bot" } },
@@ -69,6 +75,7 @@ test("ignores bridge messages, other guilds, empty messages, unmapped channels, 
     author: { id: "bridge-webhook", bot: true },
     webhookId: "bridge-webhook",
   }));
+  await handler.handleUpdate(null, discordMessage({ webhookId: "bridge-webhook" }));
   await handler(discordMessage({ guildId: "other" }));
   await handler(discordMessage({ content: "", cleanContent: "" }));
   await handler(discordMessage({ channelId: "other" }));
@@ -78,6 +85,54 @@ test("ignores bridge messages, other guilds, empty messages, unmapped channels, 
 
   assert.equal(calls.length, 0);
   assert.equal(disconnected.calls.length, 0);
+  assert.equal(refreshGroup.mock.callCount(), 0);
+});
+
+test("both channels route back to one chat without echoing to sibling channels", async () => {
+  const messageMap = createMessageMap();
+  const channels = ["channel-a", "channel-b"];
+  const discordToWhatsApp = new Map(channels.map((id) => [id, "chat-a"]));
+  const { handler, calls } = createHarness({
+    messageMap,
+    discordToWhatsApp,
+    discordWebhookIds: new Set(["hook-a", "hook-b"]),
+  });
+  const mirrored = [];
+  const handleWhatsApp = createWhatsAppMessageHandler({
+    messageMap,
+    whatsappToDiscord: new Map([["chat-a", channels]]),
+    routing: { toDiscord: () => true },
+    webhooks: new Map(channels.map((id) => [id, { send: () => mirrored.push(id) }])),
+    invalidateDiscordSenderContext: () => assert.fail("unexpected sender reset"),
+  });
+
+  for (const channelId of channels) {
+    const id = "source-" + channelId;
+    await handler(discordMessage({ channelId, id }));
+    const sent = messageMap.getWhatsAppMessage(id);
+    assert.equal(messageMap.getDiscordMessageId("chat-a", sent.key.id, channelId), id);
+    await handleWhatsApp({ ...sent, key: { ...sent.key, fromMe: true } });
+    await handler(discordMessage({ channelId, webhookId: "hook-a" }));
+    await handler(discordMessage({ channelId, webhookId: "hook-b" }));
+  }
+  assert.deepEqual(calls.map(({ chatId }) => chatId), ["chat-a", "chat-a"]);
+  assert.deepEqual(mirrored, []);
+});
+
+test("removing a route during a Discord send cannot restore stale links", async () => {
+  const messageMap = createMessageMap();
+  const discordToWhatsApp = new Map([["channel-a", "chat-a"]]);
+  const { handler } = createHarness({
+    messageMap, discordToWhatsApp,
+    getWhatsApp: () => ({
+      async sendMessage() {
+        discordToWhatsApp.delete("channel-a");
+        return { key: { remoteJid: "chat-a", id: "out" } };
+      },
+    }),
+  });
+  await handler(discordMessage());
+  assert.equal(messageMap.getWhatsAppMessage("discord-1"), undefined);
 });
 
 test("forwards messages from other bots and webhooks", async () => {
@@ -120,8 +175,7 @@ test("forwards text with sender grouping and records each sent message", async (
     ["discord-2", "chat-a"],
     ["discord-3", "chat-a"],
   ]);
-  assert.equal(links[0].length, 3);
-  assert.equal(links[1].length, 3);
+  assert.deepEqual(links.map((link) => link[3]), Array(3).fill("channel-a"));
 });
 
 test("converts Discord Markdown before forwarding text", async () => {
@@ -137,7 +191,7 @@ test("converts Discord Markdown before forwarding text", async () => {
 
 function mappedText(message, header = true) {
   const messageMap = createMessageMap();
-  messageMap.link("discord-1", "chat-a", { ...message, bridge: { part: "text", header } });
+  messageMap.link("discord-1", "chat-a", { ...message, bridge: { part: "text", header } }, "channel-a");
   return messageMap;
 }
 
@@ -206,7 +260,7 @@ test("concurrent Discord updates send only the new attachment and revoke the old
   const after = { ...before, attachments: new Map([photo("b"), photo("c")]), editedTimestamp: 2000 };
   await handler(before);
   await Promise.all([
-    handler.handleUpdate(before, { id: before.id, partial: true, fetch: async () => after }),
+    handler.handleUpdate(before, { id: before.id, channelId: before.channelId, partial: true, fetch: async () => after }),
     handler.handleUpdate(before, after),
   ]);
 
@@ -465,17 +519,21 @@ test("an in-flight Discord delivery cannot restore invalidated context", async (
   const firstSend = new Promise((resolve) => {
     releaseFirstSend = resolve;
   });
+  const firstStarted = Promise.withResolvers();
   const whatsapp = {
     async sendMessage(chatId, payload) {
       calls.push({ chatId, payload });
-      if (calls.length === 1) await firstSend;
+      if (calls.length === 1) {
+        firstStarted.resolve();
+        await firstSend;
+      }
       return { key: { remoteJid: chatId, id: `sent-${calls.length}` } };
     },
   };
   const { handler } = createHarness({ getWhatsApp: () => whatsapp });
 
   const pending = handler(discordMessage());
-  await Promise.resolve();
+  await firstStarted.promise;
   handler.invalidateSenderContext("chat-a");
   releaseFirstSend();
   await pending;
@@ -490,6 +548,20 @@ test("an in-flight Discord delivery cannot restore invalidated context", async (
 test("quotes the mapped WhatsApp message when forwarding a Discord reply", async () => {
   const { calls, handler, quoted } = createHarness();
   await handler(discordMessage({ reference: { messageId: "reply-target" } }));
+  assert.deepEqual(calls[0].options, { quoted });
+});
+
+test("replies use the mapped contact while preserving the original WhatsApp address", async () => {
+  const chatId = "15550000123@s.whatsapp.net";
+  const quoted = { key: { remoteJid: "12345@lid", id: "wa-1" } };
+  const messageMap = createMessageMap();
+  messageMap.link("reply-target", chatId, quoted, "channel-a");
+  const { calls, handler } = createHarness({
+    messageMap,
+    discordToWhatsApp: new Map([["channel-a", chatId]]),
+  });
+  await handler(discordMessage({ reference: { messageId: "reply-target" } }));
+  assert.equal(calls[0].chatId, chatId);
   assert.deepEqual(calls[0].options, { quoted });
 });
 
@@ -562,6 +634,54 @@ const convertedGif = {
   mimetype: "video/mp4",
   gifPlayback: true,
 };
+
+test("blocked Discord creates and edits skip media preparation", async (t) => {
+  const mapped = {
+    key: { remoteJid: "chat-a", id: "wa-text" },
+    message: { conversation: "original" },
+  };
+  const { calls, handler } = createHarness({
+    routing: { refreshGroup() {}, toWhatsApp: () => false },
+    convertGif,
+    messageMap: mappedText(mapped),
+  });
+  const posted = discordMessage();
+  const update = { ...posted, embeds: [lateGifEmbed] };
+  const fetch = t.mock.fn(async () => update);
+  const requestedURLs = await withGifFetch(async () => {
+    await handler(update);
+    await handler.handleUpdate(posted, update);
+    await handler.handleUpdate(posted, {
+      ...update,
+      partial: true,
+      fetch,
+    });
+  });
+
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(requestedURLs, []);
+  assert.deepEqual(calls, []);
+  assert.equal(mapped.message.conversation, "original");
+});
+
+test("a Discord GIF is skipped if forwarding is disabled during conversion", async () => {
+  let enabled = true;
+  const { calls, handler } = createHarness({
+    routing: { refreshGroup() {}, toWhatsApp: () => enabled },
+    convertGif: async () => {
+      enabled = false;
+      return convertedGif.video;
+    },
+  });
+  const requestedURLs = await withGifFetch(() => handler(discordMessage({
+    content: lateGifLink,
+    cleanContent: lateGifLink,
+    embeds: [lateGifEmbed],
+  })));
+
+  assert.deepEqual(requestedURLs, [lateGifLink]);
+  assert.deepEqual(calls.map(({ payload }) => payload), [{ text: "_*Alice*_" }]);
+});
 
 test("renders Discord GIF embeds as WhatsApp GIFs and hides the GIF link", async () => {
   const { calls, handler } = createHarness({ convertGif });

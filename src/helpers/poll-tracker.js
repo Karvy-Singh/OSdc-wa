@@ -12,7 +12,15 @@ function createPollTracker({ now = Date.now } = {}) {
   // Both message IDs point to the same poll.
   function track({ options, ...details }) {
     removeExpired();
+    const mirror = { discordId: details.discordId, channelId: details.channelId };
+    const existing = polls.get(`whatsapp:${details.whatsappId}`);
+    if (existing) {
+      existing.mirrors.push(mirror);
+      polls.set(`discord:${mirror.discordId}`, existing);
+      return existing;
+    }
     const poll = {
+      mirrors: [mirror],
       ...details,
       options: [...options],
       createdAt: now(),

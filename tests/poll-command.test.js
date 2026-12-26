@@ -32,6 +32,7 @@ test("answers the command on Discord without forwarding it", async () => {
     discordGuildId: "g1",
     discordWebhookIds: new Set(),
     discordToWhatsApp: new Map([["c1", "chat-a"]]),
+    routing: { toWhatsApp: () => true, refreshGroup: async () => {} },
     getWhatsApp: () => ({ sendMessage: async (...args) => sent.push(args) }),
     messageMap: { run: (id, work) => work() },
     pollTracker: trackPoll(),
@@ -66,8 +67,9 @@ test("answers the command on WhatsApp without forwarding it", async () => {
     discord,
     webhooks: new Map([["c1", { send: async (payload) => forwarded.push(payload) }]]),
     whatsapp: { sendMessage: async (...args) => sent.push(args) },
-    whatsappToDiscord: new Map([["chat-a", "c1"]]),
-    messageMap: { wasForwarded: () => false },
+    whatsappToDiscord: new Map([["chat-a", ["c1"]]]),
+    routing: { toDiscord: () => true, toWhatsApp: () => true },
+    messageMap: { wasForwarded: () => false, isRevoked: () => false },
     pollTracker: trackPoll(),
   });
 

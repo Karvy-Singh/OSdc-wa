@@ -5,12 +5,14 @@ const sharp = require("sharp");
 const { createMessageMap } = require("../src/helpers/message-map");
 const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
-function createHarness() {
+function createHarness({ disabledChannels = new Set(), getContactAliases } = {}) {
   const webhookCalls = [];
   const channelCalls = [];
   const links = [];
   const downloads = [];
   const invalidatedChats = [];
+  const avatarLookups = [];
+  const whatsappToDiscord = new Map([["chat-a", ["channel-a"]]]);
   const channel = {
     isTextBased: () => true,
     isSendable: () => true,
@@ -31,23 +33,48 @@ function createHarness() {
     },
   };
   const messageMap = createMessageMap();
-  messageMap.link("quoted-discord", "chat-a", { key: { remoteJid: "chat-a", id: "quoted-wa" } });
-  messageMap.link = (...args) => links.push(args);
+  const quoted = whatsappMessage({ conversation: "source" }, { key: { id: "quoted-wa" } });
+  messageMap.link("quoted-discord", "chat-a", quoted, "channel-a");
+  const link = messageMap.link;
+  messageMap.link = (...args) => {
+    const [id, chat, { bridge, ...message }, channel] = args;
+    if (bridge) assert.equal(bridge.channelId, channel);
+    links.push([id, chat, message, channel]);
+    link(...args);
+  };
+  const webhooks = new Map([["channel-a", {
+    async send(payload) {
+      webhookCalls.push(payload);
+      return { id: `webhook-${webhookCalls.length}` };
+    },
+  }]]);
+  const whatsapp = {
+    async profilePictureUrl(...args) {
+      avatarLookups.push(args);
+      return "https://example.test/avatar.png";
+    },
+  };
+  const discord = { channels: { fetch: async () => channel } };
   const handler = createWhatsAppMessageHandler({
     baileys,
-    discord: { channels: { fetch: async () => channel } },
-    webhooks: new Map([["channel-a", {
-      async send(payload) {
-        webhookCalls.push(payload);
-        return { id: `webhook-${webhookCalls.length}` };
+    discord,
+    webhooks,
+    whatsapp,
+    whatsappToDiscord,
+    getContactAliases,
+    routing: {
+      toDiscord(chatId, channelId) {
+        const mapping = whatsappToDiscord.get(chatId);
+        return mapping?.includes(channelId) && !disabledChannels.has(channelId);
       },
-    }]]),
-    whatsapp: { profilePictureUrl: async () => "https://example.test/avatar.png" },
-    whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
+    },
     messageMap,
     invalidateDiscordSenderContext: (chatId) => invalidatedChats.push(chatId),
   });
-  return { channelCalls, downloads, handler, invalidatedChats, links, webhookCalls };
+  return {
+    avatarLookups, channelCalls, discord, downloads, handler, invalidatedChats,
+    links, messageMap, webhookCalls, webhooks, whatsapp, whatsappToDiscord,
+  };
 }
 
 function whatsappMessage(message, overrides = {}) {
@@ -80,6 +107,36 @@ test("only manual own messages invalidate context among ignored messages", async
   assert.deepEqual(invalidatedChats, ["chat-a"]);
 });
 
+test("mirrors a WhatsApp contact alias once to each configured Discord channel", async () => {
+  const phoneJid = "12345@s.whatsapp.net";
+  const lid = "67890@lid";
+  const harness = createHarness({
+    getContactAliases: (jid) => jid === lid ? [phoneJid] : [],
+  });
+  const { avatarLookups, handler, messageMap, webhookCalls, webhooks, whatsappToDiscord } = harness;
+  whatsappToDiscord.set(phoneJid, ["channel-a", "channel-b"]);
+  const secondCalls = [];
+  webhooks.set("channel-b", {
+    async send(payload) {
+      secondCalls.push(payload);
+      return { id: "second-mirror" };
+    },
+  });
+  const incoming = whatsappMessage({ conversation: "from the contact" }, {
+    key: { remoteJid: lid, participant: "99999@s.whatsapp.net" },
+  });
+
+  await handler(incoming);
+  await handler(incoming);
+
+  assert.deepEqual(avatarLookups, [[phoneJid, "image"]]);
+  assert.equal(webhookCalls.length, 1);
+  assert.equal(secondCalls.length, 1);
+  assert.deepEqual(secondCalls[0], webhookCalls[0]);
+  assert.equal(messageMap.getDiscordMessageId(phoneJid, "wa-1", "channel-a"), "webhook-1");
+  assert.equal(messageMap.getDiscordMessageId(phoneJid, "wa-1", "channel-b"), "second-mirror");
+});
+
 test("forwards converted text through the webhook with sender identity and safe mentions", async () => {
   const { handler, invalidatedChats, links, webhookCalls } = createHarness();
   const incoming = whatsappMessage({ conversation: "hello *everyone* @everyone" });
@@ -93,9 +150,7 @@ test("forwards converted text through the webhook with sender identity and safe 
     files: [],
     allowedMentions: { parse: [] },
   }]);
-  const [discordId, chatId, { bridge, ...message }] = links[0];
-  assert.deepEqual([discordId, chatId, message], ["webhook-1", "chat-a", incoming]);
-  assert.equal(bridge.channelId, "channel-a");
+  assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming, "channel-a"]);
   assert.deepEqual(invalidatedChats, ["chat-a"]);
 });
 
@@ -116,9 +171,10 @@ test("routes each WhatsApp chat through its channel webhook", async () => {
     ]),
     whatsapp: { profilePictureUrl: async () => undefined },
     whatsappToDiscord: new Map([
-      ["chat-a", "channel-a"],
-      ["chat-b", "channel-b"],
+      ["chat-a", ["channel-a"]],
+      ["chat-b", ["channel-b"]],
     ]),
+    routing: { toDiscord: () => true },
     messageMap: createMessageMap(),
   });
 
@@ -146,7 +202,7 @@ test("shows WhatsApp mentions using observed push names", async () => {
       text: "hello @105252938350827",
       contextInfo: { mentionedJid: ["105252938350827@lid"] },
     },
-  }));
+  }, { key: { id: "wa-2" } }));
 
   assert.equal(webhookCalls[1].content, "hello @Karvy");
   assert.deepEqual(webhookCalls[1].allowedMentions, { parse: [] });
@@ -173,6 +229,34 @@ test("sends mapped replies through the channel with an embed and reply reference
     files: [],
     reply: { messageReference: "quoted-discord", failIfNotExists: false },
   }]);
+});
+
+test("blocked WhatsApp media skips avatar and attachment preparation", async () => {
+  const harness = createHarness({ disabledChannels: new Set(["channel-a"]) });
+  await harness.handler(whatsappMessage({
+    imageMessage: { caption: "photo", mimetype: "image/jpeg" },
+  }));
+
+  assert.deepEqual(harness.avatarLookups, []);
+  assert.deepEqual(harness.downloads, []);
+  assert.deepEqual(harness.webhookCalls, []);
+});
+
+test("a disabled Discord destination is omitted from WhatsApp media fan-out", async (t) => {
+  const harness = createHarness({ disabledChannels: new Set(["channel-b"]) });
+  harness.whatsappToDiscord.set("chat-a", ["channel-a", "channel-b"]);
+  const send = t.mock.fn(async () => ({ id: "blocked-message" }));
+  harness.webhooks.set("channel-b", { send });
+  const incoming = whatsappMessage({
+    imageMessage: { caption: "photo", mimetype: "image/jpeg" },
+  });
+
+  await harness.handler(incoming);
+
+  assert.equal(harness.downloads.length, 1);
+  assert.equal(harness.webhookCalls.length, 1);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(harness.links, [["webhook-1", "chat-a", incoming, "channel-a"]]);
 });
 
 test("downloads media and preserves its filename and MIME type", async () => {
@@ -262,7 +346,8 @@ test("continues without an avatar when profile lookup fails", async () => {
       return { id: "sent" };
     } }]]),
     whatsapp: { profilePictureUrl: async () => { throw new Error("private"); } },
-    whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
+    whatsappToDiscord: new Map([["chat-a", ["channel-a"]]]),
+    routing: { toDiscord: () => true },
     messageMap: createMessageMap(),
   });
 
@@ -288,7 +373,8 @@ test("converts a static WhatsApp WebP sticker to a Discord PNG", async () => {
       return { id: "sent" };
     } }]]),
     whatsapp: { profilePictureUrl: async () => undefined },
-    whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
+    whatsappToDiscord: new Map([["chat-a", ["channel-a"]]]),
+    routing: { toDiscord: () => true },
     messageMap: createMessageMap(),
   });
 
@@ -321,7 +407,8 @@ test("uses the thumbnail when a WhatsApp Lottie sticker cannot render", async ()
       return { id: "sent" };
     } }]]),
     whatsapp: { profilePictureUrl: async () => undefined },
-    whatsappToDiscord: new Map([["chat-a", "channel-a"]]),
+    whatsappToDiscord: new Map([["chat-a", ["channel-a"]]]),
+    routing: { toDiscord: () => true },
     messageMap: createMessageMap(),
   });
   const originalError = console.error;
@@ -359,9 +446,7 @@ test("forwards a single contact with phone and email", async () => {
   assert.equal(webhookCalls.length, 1);
   assert.equal(webhookCalls[0].content,
     "Contact: Ali Khan\nPhone: +9253454353545\nEmail: ali@example.com");
-  const [discordId, chatId, { bridge, ...message }] = links[0];
-  assert.deepEqual([discordId, chatId, message], ["webhook-1", "chat-a", incoming]);
-  assert.equal(bridge.channelId, "channel-a");
+  assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming, "channel-a"]);
 });
 
 test("forwards all contacts in an array", async () => {
@@ -438,4 +523,246 @@ test("keeps polls that are too large for Discord as text", async () => {
 
   assert.equal(webhookCalls[0].poll, undefined);
   assert.match(webhookCalls[0].content, /Poll: Long/);
+});
+
+test("fans out distinct destinations, shares media preparation, and routes quotes locally", async () => {
+  const harness = createHarness();
+  const siblingCalls = [];
+  harness.whatsappToDiscord.set("chat-a", ["channel-a", "channel-b", "channel-a"]);
+  harness.webhooks.set("channel-b", {
+    async send(payload) {
+      siblingCalls.push(payload);
+      return { id: "sibling-message" };
+    },
+  });
+  const incoming = whatsappMessage({
+    imageMessage: {
+      caption: "photo reply",
+      mimetype: "image/jpeg",
+      contextInfo: { stanzaId: "quoted-wa" },
+    },
+  });
+
+  await harness.handler(incoming);
+
+  assert.equal(harness.downloads.length, 1);
+  assert.equal(harness.avatarLookups.length, 1);
+  assert.equal(harness.webhookCalls.length, 0);
+  assert.equal(harness.channelCalls.length, 1);
+  assert.equal(harness.channelCalls[0].reply.messageReference, "quoted-discord");
+  assert.equal(siblingCalls.length, 1);
+  assert.equal(siblingCalls[0].content, "photo reply");
+  assert.deepEqual(siblingCalls[0].files, harness.channelCalls[0].files);
+  assert.deepEqual(harness.links.sort(), [
+    ["channel-1", "chat-a", incoming, "channel-a"],
+    ["sibling-message", "chat-a", incoming, "channel-b"],
+  ]);
+});
+
+test("joins concurrent duplicates and retries only failed destinations", async (t) => {
+  const harness = createHarness();
+  const error = new Error("unavailable");
+  const sendStarted = Promise.withResolvers();
+  const firstAttempt = Promise.withResolvers();
+  let attempts = 0;
+  t.mock.method(console, "error", () => {});
+  harness.whatsappToDiscord.set("chat-a", ["channel-a", "channel-b"]);
+  harness.webhooks.set("channel-b", {
+    async send() {
+      attempts += 1;
+      if (attempts === 1) {
+        sendStarted.resolve();
+        await firstAttempt.promise;
+        throw error;
+      }
+      return { id: "sibling-message" };
+    },
+  });
+  const incoming = whatsappMessage({ conversation: "retry me" });
+
+  const first = harness.handler(incoming);
+  await sendStarted.promise;
+  const duplicate = harness.handler(incoming);
+  firstAttempt.resolve();
+  await Promise.all([first, duplicate]);
+
+  assert.equal(harness.webhookCalls.length, 1);
+  assert.equal(harness.avatarLookups.length, 1);
+  assert.equal(attempts, 1);
+  assert.equal(harness.links.length, 1);
+
+  await harness.handler(incoming);
+  await harness.handler(incoming);
+
+  assert.equal(attempts, 2);
+  assert.equal(harness.webhookCalls.length, 1);
+  assert.equal(harness.avatarLookups.length, 2);
+  assert.deepEqual(harness.links[1], ["sibling-message", "chat-a", incoming, "channel-b"]);
+});
+
+test("revocation during preparation skips every destination and blocks replay", async (t) => {
+  const harness = createHarness();
+  const preparing = Promise.withResolvers();
+  const avatar = Promise.withResolvers();
+  const send = t.mock.fn(async () => ({ id: "unexpected-mirror" }));
+  harness.whatsappToDiscord.set("chat-a", ["channel-a", "channel-b"]);
+  for (const channelId of harness.whatsappToDiscord.get("chat-a")) {
+    harness.webhooks.set(channelId, { send });
+  }
+  harness.whatsapp.profilePictureUrl = () => {
+    preparing.resolve();
+    return avatar.promise;
+  };
+
+  const incoming = whatsappMessage({ conversation: "revoked before delivery" });
+  const delivery = harness.handler(incoming);
+  await preparing.promise;
+  harness.messageMap.markRevoked("chat-a", incoming.key.id);
+  avatar.resolve(undefined);
+  await delivery;
+  await harness.handler(incoming);
+
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(harness.links, []);
+});
+
+test("skips removed and changed destinations during preparation and uses matching replacement clients", async (t) => {
+  const harness = createHarness();
+  const avatar = Promise.withResolvers();
+  const staleWebhook = {
+    url: "https://example.test/old",
+    send: t.mock.fn(async () => ({ id: "stale-webhook" })),
+  };
+  const oldClient = {
+    url: "https://example.test/keep",
+    send: t.mock.fn(async () => ({ id: "old-client" })),
+  };
+  harness.whatsapp.profilePictureUrl = () => avatar.promise;
+  harness.whatsappToDiscord.set("chat-a", ["channel-a", "channel-b", "channel-c"]);
+  harness.webhooks.set("channel-b", staleWebhook);
+  harness.webhooks.set("channel-c", oldClient);
+
+  const incoming = whatsappMessage({ conversation: "hello" });
+  const delivery = harness.handler(incoming);
+  harness.whatsappToDiscord.set("chat-a", ["channel-b", "channel-c"]);
+  const changedWebhook = {
+    url: "https://example.test/new",
+    send: t.mock.fn(async () => ({ id: "changed-webhook" })),
+  };
+  harness.webhooks.set("channel-b", changedWebhook);
+  harness.webhooks.set("channel-c", {
+    url: oldClient.url,
+    send: async () => ({ id: "same-webhook" }),
+  });
+  avatar.resolve();
+  await delivery;
+
+  assert.equal(harness.webhookCalls.length, 0);
+  assert.equal(staleWebhook.send.mock.callCount(), 0);
+  assert.equal(changedWebhook.send.mock.callCount(), 0);
+  assert.equal(oldClient.send.mock.callCount(), 0);
+  assert.deepEqual(harness.links, [["same-webhook", "chat-a", incoming, "channel-c"]]);
+});
+
+test("skips a quoted reply if its destination is removed during channel fetch", async (t) => {
+  const harness = createHarness();
+  const fetchStarted = Promise.withResolvers();
+  const fetchedChannel = Promise.withResolvers();
+  harness.discord.channels.fetch = async () => {
+    fetchStarted.resolve();
+    return fetchedChannel.promise;
+  };
+
+  const delivery = harness.handler(whatsappMessage({
+    extendedTextMessage: { text: "reply", contextInfo: { stanzaId: "quoted-wa" } },
+  }));
+  await fetchStarted.promise;
+  harness.whatsappToDiscord.delete("chat-a");
+  const send = t.mock.fn(async () => ({ id: "removed-channel" }));
+  fetchedChannel.resolve({
+    isTextBased: () => true,
+    isSendable: () => true,
+    send,
+  });
+  await delivery;
+
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(harness.links, []);
+});
+
+test("skips a WhatsApp reply if forwarding is disabled during channel fetch", async (t) => {
+  const disabledChannels = new Set();
+  const harness = createHarness({ disabledChannels });
+  const send = t.mock.fn(async () => ({ id: "blocked-reply" }));
+  harness.discord.channels.fetch = async () => {
+    disabledChannels.add("channel-a");
+    return { isTextBased: () => true, isSendable: () => true, send };
+  };
+
+  await harness.handler(whatsappMessage({
+    extendedTextMessage: { text: "reply", contextInfo: { stanzaId: "quoted-wa" } },
+  }));
+
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(harness.links, []);
+});
+
+test("does not link a sent message if its route is removed during the send", async () => {
+  const harness = createHarness();
+  const sendStarted = Promise.withResolvers();
+  const sentMessage = Promise.withResolvers();
+  harness.webhooks.set("channel-a", {
+    async send() {
+      sendStarted.resolve();
+      return sentMessage.promise;
+    },
+  });
+
+  const delivery = harness.handler(whatsappMessage({ conversation: "hello" }));
+  await sendStarted.promise;
+  harness.whatsappToDiscord.delete("chat-a");
+  sentMessage.resolve({ id: "removed-channel" });
+  await delivery;
+
+  assert.deepEqual(harness.links, []);
+});
+
+test("a repeated WhatsApp event does not recreate a locally deleted mirror", async () => {
+  const { handler, messageMap, whatsappToDiscord, webhooks, links } = createHarness();
+  whatsappToDiscord.set("chat-a", ["channel-a", "channel-b"]);
+  webhooks.set("channel-b", { send: async () => ({ id: "second" }) });
+  const incoming = whatsappMessage({ conversation: "hello" });
+  await handler(incoming);
+  messageMap.removeMirror("webhook-1");
+  await handler(incoming);
+  assert.equal(links.length, 2);
+  assert.equal(messageMap.getDiscordMessageId("chat-a", "wa-1", "channel-a"), undefined);
+  assert.equal(messageMap.getDiscordMessageId("chat-a", "wa-1", "channel-b"), "second");
+  messageMap.unlinkChannel("chat-a", "channel-a");
+  assert.equal(messageMap.wasDelivered("chat-a", "wa-1", "channel-a"), false);
+});
+
+test("replies select each channel's own Discord message for the same quote", async () => {
+  const { discord, handler, messageMap, webhooks, whatsappToDiscord } = createHarness();
+  const replies = [];
+  whatsappToDiscord.set("chat-a", ["channel-a", "channel-b"]);
+  webhooks.set("channel-b", { send: () => assert.fail("expected a local reply") });
+  const source = messageMap.getWhatsAppMessage("quoted-discord");
+  messageMap.link("quoted-b", "chat-a", source, "channel-b");
+  discord.channels.fetch = async (channelId) => ({
+    isTextBased: () => true,
+    isSendable: () => true,
+    async send({ reply }) {
+      replies.push([channelId, reply.messageReference]);
+      return { id: "reply-" + channelId };
+    },
+  });
+
+  await handler(whatsappMessage({
+    extendedTextMessage: { text: "reply", contextInfo: { stanzaId: "quoted-wa" } },
+  }));
+  assert.deepEqual(replies.sort(), [
+    ["channel-a", "quoted-discord"],
+    ["channel-b", "quoted-b"],
+  ]);
 });

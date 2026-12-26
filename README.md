@@ -14,7 +14,7 @@ as the name and about of the repo suggests, but it **works on any discord server
 ## Features
 
 - Two-way message bridging: WhatsApp to Discord and Discord to WhatsApp
-- Multiple WhatsApp group and one-to-one contact chat-to-Discord channel mappings
+- One or more Discord channels per WhatsApp group or direct chat
 - Sender names and profile pictures on Discord, with Discord display names on
   WhatsApp and 30-second grouping for consecutive messages from the same sender
 - Text and common bold, italic, bold-italic, and strikethrough formatting in
@@ -35,7 +35,7 @@ as the name and about of the repo suggests, but it **works on any discord server
 - Discord custom emoji and non-Lottie stickers converted to WhatsApp stickers
 - Loop prevention for messages and actions created by the bridge
 - Persistent WhatsApp linked-device authentication between restarts
-- WhatsApp polls and shared poll results shown as text on Discord (live votes are not synced)
+- Polls in both directions, with votes from both platforms counted together
 
 Few Snippets of how it looks:
 
@@ -119,13 +119,13 @@ WhatsApp connected
 My Group 120000000000000000@g.us
 ```
 
-Stop the process with `Ctrl+C`, then map each WhatsApp chat ID to its target
-Discord channel ID. Also map each Discord channel ID to the webhook created in
-that same channel:
+Stop the process with `Ctrl+C`. Set each WhatsApp chat's destination to a
+single Discord channel ID or an array of IDs. Give each channel its own
+webhook. This example links a group to two channels and a contact to a third:
 
 ```dotenv
-BRIDGE_MAP={"120000000000000000@g.us":"111111111111111111","15551234567@s.whatsapp.net":"222222222222222222"}
-DISCORD_WEBHOOK_URLS={"111111111111111111":"https://discord.com/api/webhooks/111/token-a","222222222222222222":"https://discord.com/api/webhooks/222/token-b"}
+BRIDGE_MAP={"120000000000000000@g.us":["111111111111111111","222222222222222222"],"15551234567@s.whatsapp.net":"333333333333333333"}
+DISCORD_WEBHOOK_URLS={"111111111111111111":"https://discord.com/api/webhooks/111/token-a","222222222222222222":"https://discord.com/api/webhooks/222/token-b","333333333333333333":"https://discord.com/api/webhooks/333/token-c"}
 ```
 
 Both group JIDs (`@g.us`) and one-to-one contact JIDs (`@s.whatsapp.net` or `@lid`)
@@ -133,14 +133,17 @@ are supported. You can also manage mappings at runtime through the private
 control socket (`CONTROL_SOCKET_PATH`): `GET /v1/state` lists discovered
 `groups` and `contacts` separately alongside current `mappings`, `POST /v1/mappings`
 accepts a discovered group or contact `chatId` with a Discord `channelId`, and
-`DELETE /v1/mappings/:chatId` removes a mapping. Unknown or malformed JIDs are
+`DELETE /v1/mappings/:chatId` removes all mappings for that chat. Unknown or malformed JIDs are
 rejected.
 
 Both values must be valid JSON, with double quotes around every ID and URL.
 Each Discord channel needs an entry in `DISCORD_WEBHOOK_URLS` to receive
 WhatsApp messages. A missing entry disables WhatsApp-to-Discord forwarding only
-for that pair; the application and other pairs continue running. Start the
-bridge again with `npm start`. A successful startup prints both connection
+for that pair. The legacy `DISCORD_WEBHOOK_URL` fallback works only when
+there is a single target. Repeated channel IDs within a chat count once.
+A channel cannot belong to two WhatsApp chats, and two channels cannot share a webhook.
+
+Start the bridge again with `npm start`. A successful startup prints both connection
 messages:
 
 ```text
@@ -152,6 +155,72 @@ WhatsApp credentials are saved in `auth_info_baileys/`, so the QR code normally
 only needs to be scanned once. This directory and `.env` are ignored by Git.
 Treat both as secrets and include the credentials directory when backing up or
 moving the service.
+
+## Announcement groups
+
+The bridge treats WhatsApp Community announcement groups and groups where
+only admins can post as **WhatsApp → Discord only**, even when the linked
+account is an admin. This also applies to existing single-channel mappings.
+Discord messages, replies, edits, deletions, reactions and pins stay on Discord.
+WhatsApp posts and their updates still reach every linked channel.
+
+The bridge checks WhatsApp's `announce` and `isCommunityAnnounce` flags before
+forwarding Discord activity. Concurrent checks for the same group share one
+request. If a check fails or either flag is unknown, the bridge skips the
+action. Refreshing the dashboard cannot override these checks. No new
+configuration is required.
+
+## Multiple Discord channels
+
+For a regular WhatsApp group linked to channels A and B, the bridge handles
+each destination separately.
+
+- A WhatsApp message goes to A and B. If delivery to B fails, A still receives
+  its copy. If WhatsApp repeats the event while the links are cached, only
+  missing destinations are attempted again.
+- A message sent in A or B goes to WhatsApp once. The bridge ignores its own
+  output, so the message does not reappear in the other Discord channel.
+- WhatsApp replies quote the matching message in each channel. Without a
+  local match, the reply appears as a regular message. A reply to either
+  mirror on Discord quotes the same WhatsApp original.
+- WhatsApp text edits, revocations, reactions and pins apply to all linked
+  copies. Removing a mirror in A leaves the WhatsApp original and B intact.
+  Replayed events skip locally removed copies while their links are cached.
+  Deleting a Discord author's original
+  post still revokes its WhatsApp outputs.
+  Existing single-channel mappings keep their two-way delete behaviour.
+- Discord reactions and pins go to WhatsApp. The bridge suppresses their
+  echoes, so they do not propagate to sibling channels.
+
+### Manage mappings through the control API
+
+Use the private Unix socket configured by `CONTROL_SOCKET_PATH` (default
+`control.sock` in the working directory). Inspect `/v1/state` for available
+groups, contacts, channels and one `mappings` entry per pair. To add a second channel,
+POST the same chat ID with a different channel ID. The bridge creates a webhook
+if needed, which requires **Manage Webhooks**. Repeating a pair is safe.
+
+```bash
+socket=control.sock
+curl --unix-socket "$socket" http://localhost/v1/state
+curl --unix-socket "$socket" -H 'Content-Type: application/json' \
+  -d '{"chatId":"120000000000000000@g.us","channelId":"222222222222222222"}' \
+  http://localhost/v1/mappings
+
+# Remove only the second channel
+curl --unix-socket "$socket" -X DELETE \
+  http://localhost/v1/mappings/120000000000000000%40g.us/222222222222222222
+```
+
+`DELETE /v1/mappings/{chatId}` removes **all** targets for that chat.
+Removing a pair drops its message links and stops forwarding. Existing
+Discord messages and the channel's webhook remain in place.
+
+Existing single-ID maps and unversioned config files load without conversion
+on disk. A control API change saves `version: 2` with arrays in `bridgeMap`
+and per-channel URLs in `webhookUrls`. The saved file (`BRIDGE_CONFIG_PATH`,
+default `bridge-config.json`) takes precedence over `.env` on restart and
+reload. Keep it private because it contains webhook tokens.
 
 ## Edits and restarts
 
@@ -175,9 +244,11 @@ the session itself (owner-only `0600` on Unix, private directory on Windows).
 The bridge falls back to memory if it cannot open the store. Restored links
 do not include the message body needed for WhatsApp quote previews.
 
-A deleted message keeps only its ID, so WhatsApp sending it or an old edit
-again does not bring it back. After a restart, this also needs
-`MESSAGE_MAP_PATH`.
+The bridge remembers the last 10,000 WhatsApp revocations by chat and message
+ID, separately from Discord links. Replaying a revoked message or its edits
+cannot recreate it in any channel while that record is kept, even if delivery
+originally failed there. Set `MESSAGE_MAP_PATH` to retain these records across
+restarts.
 
 ## Limitations
 
@@ -214,14 +285,18 @@ from Discord therefore replaces the previous one.
   (such as `participantCount` and group participant resolution) apply only to
   `@g.us` groups and are not applied to one-to-one contact chats.
 
-Discord polls are forwarded as WhatsApp polls, but votes are not synced. WhatsApp
-votes do not change the Discord poll, and Discord votes do not appear on WhatsApp.
+Polls are bridged both ways and counted as one poll. Reply to a poll with
+`!poll results` to see the totals. Polls are tracked in memory for 48 hours, so
+they are forgotten on restart. WhatsApp polls with more than 10 options, or an
+option over 55 characters, arrive on Discord as text. Someone who votes on both
+platforms is counted twice.
 
 ## Running continuously
 
 When running under the included systemd unit, you can add or remove bridge
-groups without restarting the WhatsApp or Discord connections. Edit `BRIDGE_MAP`
-and any matching webhook entry in `.env`, then reload the service:
+groups without restarting the WhatsApp or Discord connections. Edit the saved
+config file if present, or `BRIDGE_MAP` and matching webhook entries in `.env`,
+then reload the service:
 
 ```bash
 sudo systemctl reload osdc-wa

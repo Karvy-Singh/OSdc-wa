@@ -67,7 +67,7 @@ function resolveContactName(record) {
 }
 
 function createBridgeController({
-  whatsappToDiscord,
+  bridgeMappings,
   getDiscordChannels,
   isDiscordReady,
   isWhatsAppConnected,
@@ -75,8 +75,6 @@ function createBridgeController({
   refreshContacts = async () => {},
   getSelfJids = () => [],
   rememberPushNames = () => {},
-  ensureWebhook,
-  persistAndApply,
   logger = console,
 }) {
   const availableGroups = new Map();
@@ -245,7 +243,8 @@ function createBridgeController({
   async function getGroups() {
     if (isWhatsAppConnected() && fetchGroups) {
       try {
-        rememberGroups(await fetchGroups());
+        const groups = await fetchGroups();
+        if (groups) rememberGroups(groups);
       } catch (error) {
         logger.error("Could not refresh WhatsApp groups:", error);
       }
@@ -302,7 +301,7 @@ function createBridgeController({
       groups,
       contacts,
       channels,
-      mappings: [...whatsappToDiscord].map(([chatId, channelId]) => {
+      mappings: [...bridgeMappings.discordToWhatsApp].map(([channelId, chatId]) => {
         const chatType = getChatType(chatId);
         const isGroup = chatType === "group";
         const isContact = chatType === "contact";
@@ -353,34 +352,15 @@ function createBridgeController({
       throw badRequest("That Discord channel is not available");
     }
 
-    const existingChat = [...whatsappToDiscord].find(
-      ([mappedChatId, mappedChannelId]) =>
-        mappedChannelId === channelId && mappedChatId !== chatId
-    );
-    if (existingChat) {
-      throw badRequest(
-        "That Discord channel is already connected to another WhatsApp chat",
-        409
-      );
-    }
-
-    const bridgeMap = Object.fromEntries(whatsappToDiscord);
-    await ensureWebhook(channelId);
-    bridgeMap[chatId] = channelId;
-    persistAndApply(bridgeMap);
+    const mapping = await bridgeMappings.addMapping({ chatId, channelId });
     logger.log(`Bridge mapping added: ${chatId} -> ${channelId}`);
-    return { chatId, channelId };
+    return mapping;
   }
 
-  async function removeMapping(chatId) {
-    if (!whatsappToDiscord.has(chatId)) {
-      throw badRequest("Mapping not found", 404);
-    }
-    const bridgeMap = Object.fromEntries(whatsappToDiscord);
-    delete bridgeMap[chatId];
-    persistAndApply(bridgeMap);
-    logger.log(`Bridge mapping removed: ${chatId}`);
-    return { chatId };
+  async function removeMapping(chatId, channelId) {
+    const mapping = await bridgeMappings.removeMapping(chatId, channelId);
+    logger.log(`Bridge mapping removed: ${channelId ? [chatId, channelId].join(" -> ") : chatId}`);
+    return mapping;
   }
 
   return {

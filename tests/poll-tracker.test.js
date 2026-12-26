@@ -40,3 +40,13 @@ test("forgets polls after 48 hours", () => {
   assert.equal(tracker.find("discord", "d1"), undefined);
   assert.equal(tracker.find("whatsapp", "w1"), undefined);
 });
+test("counts copies in several channels as one poll", () => {
+  const tracker = createPollTracker();
+  const first = tracker.track(poll);
+  const second = tracker.track({ ...poll, discordId: "d2" });
+
+  assert.equal(second, first);
+  assert.equal(tracker.find("discord", "d2"), first);
+  assert.equal(first.mirrors.length, 2);
+  assert.equal(tracker.list().length, 1);
+});

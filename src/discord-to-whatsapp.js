@@ -157,6 +157,7 @@ function createDiscordMessageHandler({
   discordWebhookIds = new Set(),
   discordGuildId,
   discordToWhatsApp,
+  routing,
   getWhatsApp,
   messageMap,
   convertGif = gifToMp4,
@@ -177,15 +178,21 @@ function createDiscordMessageHandler({
     }
   }
 
-  async function sendMessage(chatId, discordMessageId, payload, options, bridge = { part: "sticker" }) {
+  async function sendMessage(chatId, message, payload, options, bridge = { part: "sticker" }) {
+    const { id, channelId } = message;
+    if (!routing.toWhatsApp(chatId, channelId)) return false;
     if (payload.gif) payload = await toGifPlayback(payload);
-    const sentMessage = await getWhatsApp().sendMessage(chatId, payload, options);
-    messageMap.link(discordMessageId, chatId, { ...sentMessage, bridge });
+    const whatsapp = getWhatsApp();
+    if (!whatsapp || !routing.toWhatsApp(chatId, channelId)) return false;
+    const sentMessage = await whatsapp.sendMessage(chatId, payload, options);
+    if (discordToWhatsApp.get(channelId) === chatId) {
+      messageMap.link(id, chatId, { ...sentMessage, bridge }, channelId);
+    }
     return sentMessage;
   }
 
-  async function sendSticker(chatId, discordMessageId, source, options) {
-    const { url, format } = source;
+  async function sendSticker(chatId, message, { url, format }, options) {
+    if (!routing.toWhatsApp(chatId, message.channelId)) return false;
     const lottie = format === StickerFormatType.Lottie;
     const response = await fetch(url, lottie ? { signal: AbortSignal.timeout(10_000) } : undefined);
     if (!response.ok || (lottie && !response.body)) {
@@ -195,7 +202,7 @@ function createDiscordMessageHandler({
 
     if (lottie) {
       const payload = await renderLottieWebp(await readLottie(response));
-      return sendMessage(chatId, discordMessageId, payload, options);
+      return sendMessage(chatId, message, payload, options);
     }
 
     const input = Buffer.from(await response.arrayBuffer());
@@ -207,7 +214,7 @@ function createDiscordMessageHandler({
       .webp({ quality: 80 })
       .toBuffer();
 
-    await sendMessage(chatId, discordMessageId, { sticker }, options);
+    return sendMessage(chatId, message, { sticker }, options);
   }
 
   function handleDiscordMessage(message) {
@@ -240,6 +247,8 @@ function createDiscordMessageHandler({
 
     const chatId = discordToWhatsApp.get(message.channelId);
     if (!chatId || !getWhatsApp()) return;
+    await routing.refreshGroup(chatId);
+    if (!routing.toWhatsApp(chatId, message.channelId)) return;
 
     // The command is answered here and never forwarded.
     if (pollTracker && !forwardedMessage && isPollCommand(message.content)) {
@@ -259,10 +268,11 @@ function createDiscordMessageHandler({
 
     try {
       const senderGeneration = senderGenerationByChat.get(chatId) || 0;
-      const quoted = forwardedMessage
-        ? undefined
-        : messageMap.getWhatsAppMessage(message.reference?.messageId);
-      const sendOptions = quoted && !quoted.restored ? { quoted } : undefined;
+      const quotedId = forwardedMessage ? undefined : message.reference?.messageId;
+      const quoted = messageMap.getWhatsAppMessage(quotedId);
+      const sendOptions = quoted && !quoted.restored && messageMap.getChatId(quotedId) === chatId
+        ? { quoted }
+        : undefined;
       const revision = message.editedTimestamp || 0;
       const previousMessage = lastSenderByChat.get(chatId);
       const senderName = message.member?.displayName || message.author.displayName;
@@ -279,18 +289,16 @@ function createDiscordMessageHandler({
       let forwarded = false;
 
       if (text) {
-        await sendMessage(chatId, message.id, { text }, sendOptions, {
+        forwarded = await sendMessage(chatId, message, { text }, sendOptions, {
           part: "text", header: showSenderName, digest: fingerprint(content), revision,
         });
-        forwarded = true;
       }
 
       for (const [, animated, , id] of customEmojis) {
         const extension = animated ? "gif" : "png";
         try {
           const url = `https://cdn.discordapp.com/emojis/${id}.${extension}?size=512&quality=lossless`;
-          await sendSticker(chatId, message.id, { url }, sendOptions);
-          forwarded = true;
+          forwarded = await sendSticker(chatId, message, { url }, sendOptions) || forwarded;
         } catch (error) {
           console.error(`Could not forward Discord emoji ${id}:`, error);
         }
@@ -298,8 +306,7 @@ function createDiscordMessageHandler({
 
       for (const sticker of sourceMessage.stickers.values()) {
         try {
-          await sendSticker(chatId, message.id, sticker, sendOptions);
-          forwarded = true;
+          forwarded = await sendSticker(chatId, message, sticker, sendOptions) || forwarded;
         } catch (error) {
           console.error(`Could not forward Discord sticker ${sticker.name}:`, error);
         }
@@ -307,22 +314,23 @@ function createDiscordMessageHandler({
 
       if (sourceMessage.poll) {
         const poll = getPollPayload(sourceMessage.poll);
-        const sent = await sendMessage(chatId, message.id, poll, sendOptions, { part: "poll", revision });
-        pollTracker?.track({
-          discordId: message.id,
-          whatsappId: sent.key.id,
-          channelId: message.channelId,
-          question: poll.poll.name,
-          secret: sent.message?.messageContextInfo?.messageSecret,
-          createdByBridge: true,
-          options: poll.poll.values,
-        });
-        forwarded = true;
+        const sent = await sendMessage(chatId, message, poll, sendOptions, { part: "poll", revision });
+        if (sent) {
+          pollTracker?.track({
+            discordId: message.id,
+            whatsappId: sent.key.id,
+            channelId: message.channelId,
+            question: poll.poll.name,
+            secret: sent.message?.messageContextInfo?.messageSecret,
+            createdByBridge: true,
+            options: poll.poll.values,
+          });
+          forwarded = true;
+        }
       }
 
       for (const [part, payload] of media) {
-        await sendMessage(chatId, message.id, payload, sendOptions, { part, revision });
-        forwarded = true;
+        forwarded = await sendMessage(chatId, message, payload, sendOptions, { part, revision }) || forwarded;
       }
 
       const currentMessage = lastSenderByChat.get(chatId);
@@ -343,25 +351,30 @@ function createDiscordMessageHandler({
   }
 
   async function handleDiscordMessageUpdate(oldMessage, message) {
-    const { id } = message;
+    const { id, channelId } = message;
+    const chatId = discordToWhatsApp.get(channelId);
+    if (!chatId || (!message.partial && shouldIgnore(message))) return;
     try {
       // discord.js mutates the cached message again while an earlier edit is queued.
       const next = message.partial || oldMessage?.partial ? null : snapshot(message);
       await messageMap.run(id, async () => {
+        await routing.refreshGroup(chatId);
+        if (!routing.toWhatsApp(chatId, channelId)) return;
         const outputs = messageMap.getWhatsAppMessages(id, true);
         if (!outputs[0]?.bridge?.part || !getWhatsApp()) return;
         if (!next) message = await message.fetch();
         if (shouldIgnore(message) || message.messageSnapshots?.size) return;
-        const chatId = discordToWhatsApp.get(message.channelId);
-        if (!chatId || outputs.some(({ key }) => key.remoteJid !== chatId)) return;
-        await syncOutputs(chatId, id, next || snapshot(message), outputs);
+        if (!routing.toWhatsApp(chatId, channelId) || messageMap.getChatId(id) !== chatId) return;
+        await syncOutputs(chatId, message, next || snapshot(message), outputs);
       });
     } catch (error) {
       console.error("Discord -> WhatsApp edit failed:", error.message);
     }
   }
 
-  async function syncOutputs(chatId, id, next, outputs) {
+  async function syncOutputs(chatId, message, next, outputs) {
+    const { id, channelId } = message;
+    const canSend = () => routing.toWhatsApp(chatId, channelId) && getWhatsApp() === whatsapp;
     const { content, media, name, revision } = next;
     const latest = Math.max(...outputs.map(({ bridge }) => bridge.revision || 0));
     if (revision < latest) return;
@@ -375,14 +388,15 @@ function createDiscordMessageHandler({
     // Don't erase a link or revoke a file until its replacement has arrived.
     for (const [part, payload] of media) {
       if (!parts.has(part)) {
-        await sendMessage(chatId, id, payload, undefined, { part, revision });
+        if (!await sendMessage(chatId, message, payload, undefined, { part, revision })) return;
       }
     }
     if (text && !caption) {
-      await sendMessage(chatId, id, { text }, undefined, { part: "text", digest, revision });
+      if (!await sendMessage(chatId, message, { text }, undefined, { part: "text", digest, revision })) return;
     }
     const changedText = text && caption && !caption.missing && digest !== caption.bridge.digest;
     if (changedText) {
+      if (!canSend()) return;
       try {
         await whatsapp.sendMessage(chatId, { text, edit: caption.key });
         caption.message = { extendedTextMessage: { text } };
@@ -403,6 +417,7 @@ function createDiscordMessageHandler({
       if (part.startsWith("file:") && !next.hasFiles) continue;
       if (part.startsWith("embed:") && !next.hasEmbeds) continue;
       if (!output.missing) {
+        if (!canSend()) return;
         // Our own revoke can echo back before the send resolves.
         output.missing = true;
         try {

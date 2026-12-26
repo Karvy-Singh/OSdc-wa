@@ -132,3 +132,68 @@ test("evicts the oldest Discord message after 10,000 entries", () => {
   assert.equal(map.wasForwarded("chat-a", "wa-0"), false);
   assert.equal(map.getDiscordMessageId("chat-a", "wa-10000"), "discord-10000");
 });
+
+test("relinking or dropping one destination preserves the other copy", () => {
+  const map = createMessageMap();
+  const source = whatsappMessage("chat", "wa");
+  map.link("old", "chat", source, "a");
+  map.link("second", "chat", source, "b");
+  map.link("first", "chat", source, "a");
+
+  assert.equal(map.getWhatsAppMessage("old"), undefined);
+  assert.equal(map.getDiscordMessageId("chat", "wa", "a"), "first");
+  assert.equal(map.getDiscordMessageId("chat", "wa", "b"), "second");
+  assert.equal(map.getDiscordMessageId("chat", "wa", "other"), undefined);
+
+  map.unlinkChannel("chat", "a");
+  assert.equal(map.getWhatsAppMessage("first"), undefined);
+  assert.equal(map.getDiscordMessageId("chat", "wa", "a"), undefined);
+  assert.equal(map.getWhatsAppMessageById("chat", "wa"), source);
+  assert.equal(map.getWhatsAppMessage("second"), source);
+});
+
+test("evicting the oldest copy keeps its sibling linked", () => {
+  const map = createMessageMap();
+  const source = whatsappMessage("chat", "wa");
+  map.link("first", "chat", source, "a");
+  map.link("second", "chat", source, "b");
+  for (let i = 1; i < 10_000; i++) {
+    map.link(String(i), "chat", whatsappMessage("chat", String(i)), "a");
+  }
+  assert.equal(map.getDiscordMessageId("chat", "wa", "a"), undefined);
+  assert.equal(map.getDiscordMessageId("chat", "wa", "b"), "second");
+});
+
+test("revocation markers are bounded, chat-specific and cover every destination", () => {
+  const map = createMessageMap();
+  for (let i = 0; i <= 10_000; i++) map.markRevoked("chat-a", String(i));
+  assert.equal(map.isRevoked("chat-a", "0"), false);
+  assert.equal(map.isRevoked("chat-a", "1"), true);
+  assert.equal(map.wasDelivered("chat-a", "10000", "new-channel"), true);
+  assert.equal(map.wasDelivered("chat-b", "10000", "new-channel"), false);
+});
+
+test("restart preserves separate mirrors, local removals and revokes without links", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-fanout-"));
+  const file = path.join(dir, "links.sqlite");
+  let map = createMessageMap(file);
+  t.after(() => {
+    map.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const channel of ["a", "b"]) {
+    map.link(channel, "chat", whatsappMessage("chat", "keep"), channel);
+    map.link(channel + "-2", "chat", whatsappMessage("chat", "local"), channel);
+  }
+  map.removeMirror("a-2");
+  map.markRevoked("chat", "failed-everywhere");
+  map.close();
+  map = createMessageMap(file);
+  for (const channel of ["a", "b"]) {
+    assert.equal(map.getDiscordMessageId("chat", "keep", channel), channel);
+    assert.equal(map.wasDelivered("chat", "failed-everywhere", channel), true);
+  }
+  assert.equal(map.getDiscordMessageId("chat", "local", "a"), undefined);
+  assert.equal(map.wasDelivered("chat", "local", "a"), true);
+  assert.equal(map.getDiscordMessageId("chat", "local", "b"), "b-2");
+});

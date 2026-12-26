@@ -1,47 +1,88 @@
-const { RESTJSONErrorCodes } = require("discord.js");
 const { isContactJid, resolveMappedChatId } = require("./bridge-control");
+const { RESTJSONErrorCodes } = require("discord.js");
 const { fingerprint } = require("./message-map");
 const { readWhatsAppMessage } = require("../whatsapp-to-discord");
 
-const REACTION_SUPPRESSION_MS = 30_000;
-const PIN_SUPPRESSION_MS = 30_000;
 const WHATSAPP_PIN_DURATION_SECONDS = 2_592_000;
+
+// Each outgoing pin or reaction can echo once, even for repeated identical actions.
+function expectEcho(echoes, key) {
+  const queue = echoes.get(key) || new Set();
+  function cancel() {
+    clearTimeout(timer);
+    queue.delete(cancel);
+    if (!queue.size && echoes.get(key) === queue) echoes.delete(key);
+  }
+  const timer = setTimeout(cancel, 30_000).unref();
+  queue.add(cancel);
+  echoes.set(key, queue);
+  return cancel;
+}
+
+function consumeEcho(echoes, key) {
+  const cancel = echoes?.get(key)?.values().next().value;
+  if (!cancel) return false;
+  cancel();
+  return true;
+}
 
 function createMessageActionHandlers({
   baileys,
   discord,
   discordGuildId,
+  discordToWhatsApp,
+  getContactAliases,
   getWhatsApp,
   messageMap,
   pushNames,
+  routing,
   webhooks,
   whatsappToDiscord,
-  getContactAliases,
 }) {
   const suppressedWhatsAppReactions = new Map();
   const forwardedDiscordReactions = new Map();
+  const pendingReactions = new Map();
   const whatsappReactions = new Map();
-  let pinRoutes = buildPinRoutes();
+  const pinRoutes = new Map();
+  const whatsappPinSuppressions = new Map();
+  refreshPinRoutes();
 
-  function buildPinRoutes(previous) {
-    const routes = new Map();
-    for (const [chatId, channelId] of whatsappToDiscord) {
-      const route = previous?.get(channelId);
-      routes.set(channelId, route?.chatId === chatId ? route : {
-        chatId,
-        channelId,
-        suppressedDiscord: new Map(),
-        suppressedWhatsApp: new Map(),
-      });
+  function refreshPinRoutes() {
+    for (const [channelId, route] of pinRoutes) {
+      if (discordToWhatsApp.get(channelId) !== route.chatId) {
+        pinRoutes.delete(channelId);
+      }
     }
-    return routes;
+    for (const chatId of whatsappPinSuppressions.keys()) {
+      if (!whatsappToDiscord.has(chatId)) whatsappPinSuppressions.delete(chatId);
+    }
+    for (const [channelId, chatId] of discordToWhatsApp) {
+      if (pinRoutes.has(channelId)) continue;
+      if (!whatsappPinSuppressions.has(chatId)) {
+        whatsappPinSuppressions.set(chatId, new Map());
+      }
+      pinRoutes.set(channelId, { chatId, channelId, suppressedDiscord: new Map() });
+    }
   }
 
-  function isCurrentPinRoute(route, chatId = route.chatId) {
-    return (
-      pinRoutes.get(route.channelId) === route &&
-      whatsappToDiscord.get(chatId) === route.channelId
-    );
+  function isCurrentPinRoute(route) {
+    return pinRoutes.get(route.channelId) === route &&
+      discordToWhatsApp.get(route.channelId) === route.chatId;
+  }
+
+  async function forEachCopy(chatId, messageId, apply) {
+    const channels = whatsappToDiscord.get(chatId) || [];
+    await Promise.all(channels.map(async (channelId) => {
+      // A slow webhook should only delay actions on its own copy.
+      const pending = messageMap.pendingDelivery(chatId, messageId, channelId);
+      if (pending) await pending;
+      const id = messageMap.getDiscordMessageId(chatId, messageId, channelId);
+      if (id) await apply(channelId, id);
+    }));
+  }
+
+  function getMappedChatId(key) {
+    return resolveMappedChatId(whatsappToDiscord, key, getContactAliases);
   }
 
   function getWhatsAppKey(chatId, messageId) {
@@ -52,47 +93,7 @@ function createMessageActionHandlers({
     return `${messageId}:${isPinned}`;
   }
 
-  function suppressPin(suppressions, key) {
-    suppressions.set(key, Date.now() + PIN_SUPPRESSION_MS);
-  }
-
-  function consumeSuppressedPin(suppressions, key) {
-    const expiresAt = suppressions.get(key);
-    suppressions.delete(key);
-    return Boolean(expiresAt && expiresAt > Date.now());
-  }
-
-  function suppressWhatsAppReaction(chatId, messageId, text) {
-    const key = getWhatsAppKey(chatId, messageId);
-    const pending = suppressedWhatsAppReactions.get(key) || [];
-    pending.push({ text, expiresAt: Date.now() + REACTION_SUPPRESSION_MS });
-    suppressedWhatsAppReactions.set(key, pending);
-  }
-
-  function consumeSuppressedWhatsAppReaction(chatId, messageId, text) {
-    const key = getWhatsAppKey(chatId, messageId);
-    const now = Date.now();
-    const pending = (suppressedWhatsAppReactions.get(key) || []).filter(
-      ({ expiresAt }) => expiresAt > now
-    );
-    const index = pending.findIndex((reaction) => reaction.text === text);
-
-    if (index === -1) {
-      if (pending.length) suppressedWhatsAppReactions.set(key, pending);
-      else suppressedWhatsAppReactions.delete(key);
-      return false;
-    }
-
-    pending.splice(index, 1);
-    if (pending.length) suppressedWhatsAppReactions.set(key, pending);
-    else suppressedWhatsAppReactions.delete(key);
-    return true;
-  }
-
-  async function fetchDiscordMessage(chatId, discordMessageId) {
-    const channelId = whatsappToDiscord.get(chatId);
-    if (!channelId) return undefined;
-
+  async function fetchDiscordMessage(channelId, discordMessageId) {
     const channel = await discord.channels.fetch(channelId);
     if (!channel?.isTextBased() || !channel.messages) return undefined;
     return channel.messages.fetch(discordMessageId);
@@ -111,7 +112,7 @@ function createMessageActionHandlers({
   }
 
   async function initializeDiscordPins() {
-    pinRoutes = buildPinRoutes(pinRoutes);
+    refreshPinRoutes();
     const pending = [];
     for (const route of pinRoutes.values()) {
       if (route.pinnedIds) continue;
@@ -127,20 +128,16 @@ function createMessageActionHandlers({
     const whatsapp = getWhatsApp();
     if (!whatsapp) return;
 
-    const { chatId, suppressedWhatsApp } = route;
+    const { chatId, channelId } = route;
+    const suppressions = whatsappPinSuppressions.get(chatId);
     const whatsappMessages = messageMap
       .getWhatsAppMessages(discordMessageId)
-      .filter(
-        ({ key }) =>
-          key.remoteJid === chatId ||
-          key.remoteJidAlt === chatId ||
-          resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ===
-            chatId
-      );
+      .filter(({ key }) => getMappedChatId(key) === chatId);
+    if (!whatsappMessages.length) return;
+    await routing.refreshGroup(chatId);
     for (const whatsappMessage of whatsappMessages) {
-      if (!isCurrentPinRoute(route)) return;
-      const suppressionKey = getPinKey(whatsappMessage.key.id, isPinned);
-      suppressPin(suppressedWhatsApp, suppressionKey);
+      if (!isCurrentPinRoute(route) || !routing.toWhatsApp(chatId, channelId)) return;
+      const clearSuppression = expectEcho(suppressions, getPinKey(whatsappMessage.key.id, isPinned));
       try {
         await whatsapp.sendMessage(chatId, isPinned
           ? {
@@ -150,7 +147,7 @@ function createMessageActionHandlers({
           }
           : { pin: whatsappMessage.key, type: 2 });
       } catch (error) {
-        consumeSuppressedPin(suppressedWhatsApp, suppressionKey);
+        clearSuppression();
         console.error("Discord -> WhatsApp pin failed:", error);
       }
     }
@@ -162,6 +159,7 @@ function createMessageActionHandlers({
 
     try {
       if (route.loading) await route.loading;
+      if (!isCurrentPinRoute(route)) return;
       const pinned = await channel.messages.fetchPinned();
       if (!isCurrentPinRoute(route)) return;
       const current = new Set(pinned.keys());
@@ -175,7 +173,7 @@ function createMessageActionHandlers({
         if (wasPinned === isPinned) continue;
 
         const suppressionKey = getPinKey(discordMessageId, isPinned);
-        if (consumeSuppressedPin(route.suppressedDiscord, suppressionKey)) {
+        if (consumeEcho(route.suppressedDiscord, suppressionKey)) {
           continue;
         }
         await forwardDiscordPin(route, discordMessageId, isPinned);
@@ -190,52 +188,40 @@ function createMessageActionHandlers({
     const pin = content?.pinInChatMessage;
     if (!pin) return false;
 
-    const rawChatId = pin.key?.remoteJid || whatsappMessage.key.remoteJid;
-    const chatId =
-      resolveMappedChatId(
-        whatsappToDiscord,
-        {
-          remoteJid: rawChatId,
-          remoteJidAlt: pin.key?.remoteJidAlt || whatsappMessage.key.remoteJidAlt,
-        },
-        getContactAliases
-      ) || rawChatId;
+    const chatId = getMappedChatId({
+      remoteJid: pin.key?.remoteJid || whatsappMessage.key.remoteJid,
+      remoteJidAlt: pin.key?.remoteJidAlt || whatsappMessage.key.remoteJidAlt,
+    });
     const whatsappMessageId = pin.key?.id;
     const isPinned = pin.type === 1;
     if (!chatId || !whatsappMessageId || (!isPinned && pin.type !== 2)) {
       return true;
     }
 
-    const route = pinRoutes.get(whatsappToDiscord.get(chatId));
-    if (!route) return true;
-
     const whatsappSuppressionKey = getPinKey(whatsappMessageId, isPinned);
     if (
       whatsappMessage.key.fromMe &&
-      route.chatId === chatId &&
-      consumeSuppressedPin(route.suppressedWhatsApp, whatsappSuppressionKey)
+      consumeEcho(whatsappPinSuppressions.get(chatId), whatsappSuppressionKey)
     ) {
       return true;
     }
 
-    const discordMessageId = messageMap.getDiscordMessageId(
-      chatId,
-      whatsappMessageId
-    );
-    if (!discordMessageId) return true;
-
-    const discordSuppressionKey = getPinKey(discordMessageId, isPinned);
-    try {
-      const message = await fetchDiscordMessage(chatId, discordMessageId);
-      if (route.loading) await route.loading;
-      if (!message || !isCurrentPinRoute(route, chatId)) return true;
-      suppressPin(route.suppressedDiscord, discordSuppressionKey);
-      if (isPinned) await message.pin("Mirrored WhatsApp pin");
-      else await message.unpin("Mirrored WhatsApp unpin");
-    } catch (error) {
-      consumeSuppressedPin(route.suppressedDiscord, discordSuppressionKey);
-      console.error("WhatsApp -> Discord pin failed:", error);
-    }
+    await forEachCopy(chatId, whatsappMessageId, async (channelId, id) => {
+      const route = pinRoutes.get(channelId);
+      if (route?.chatId !== chatId || !routing.toDiscord(chatId, channelId)) return;
+      let clearSuppression;
+      try {
+        const message = await fetchDiscordMessage(channelId, id);
+        if (route.loading) await route.loading;
+        if (!message || !isCurrentPinRoute(route) || !routing.toDiscord(chatId, channelId)) return;
+        clearSuppression = expectEcho(route.suppressedDiscord, getPinKey(id, isPinned));
+        if (isPinned) await message.pin("Mirrored WhatsApp pin");
+        else await message.unpin("Mirrored WhatsApp unpin");
+      } catch (error) {
+        clearSuppression?.();
+        console.error("WhatsApp -> Discord pin failed:", channelId, error);
+      }
+    });
     return true;
   }
 
@@ -249,24 +235,28 @@ function createMessageActionHandlers({
     }
   }
 
-  function isCurrentRoute({ chatId, key }, message) {
-    // A contact's LID alias may not be known yet after a restart.
-    const chatIds = [chatId, resolveMappedChatId(whatsappToDiscord, key, getContactAliases)];
-    return message.channelId &&
-      chatIds.some((id) => whatsappToDiscord.get(id) === message.channelId);
-  }
-
   async function handleDiscordMessageDelete(message) {
     if (message.guildId !== discordGuildId) return;
 
-    const whatsappMessages = messageMap.getWhatsAppMessages(message.id);
-    if (!whatsappMessages.length) return;
-    messageMap.unlinkDiscordMessage(message.id);
+    whatsappReactions.delete(message.id);
+    const source = messageMap.getWhatsAppMessage(message.id);
+    if (!source) return;
+    // A moderator removing one mirror must not revoke the shared original.
+    const chatId = messageMap.getChatId(message.id);
+    if (!source.key.fromMe && whatsappToDiscord.get(chatId)?.length > 1) {
+      return messageMap.removeMirror(message.id);
+    }
+    await routing.refreshGroup(chatId);
+    if (!source.key.fromMe && !routing.toWhatsApp(chatId, message.channelId)) {
+      return messageMap.removeMirror(message.id);
+    }
+
+    const whatsappMessages = messageMap.unlinkDiscordMessage(message.id);
     const whatsapp = getWhatsApp();
     if (!whatsapp) return;
 
     for (const whatsappMessage of whatsappMessages) {
-      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage, message)) continue;
+      if (!routing.toWhatsApp(chatId, message.channelId)) continue;
       try {
         await whatsapp.sendMessage(whatsappMessage.key.remoteJid, {
           delete: whatsappMessage.key,
@@ -285,69 +275,54 @@ function createMessageActionHandlers({
         return;
       }
 
-      const whatsappMessage = messageMap.getWhatsAppMessage(
-        reaction.message.id
-      );
-      const whatsapp = getWhatsApp();
-      if (!whatsappMessage || !whatsapp) return;
-      if (whatsappMessage.restored && !isCurrentRoute(whatsappMessage, reaction.message)) return;
+      const { message, emoji } = reaction;
+      const key = messageMap.getWhatsAppMessage(message.id)?.key;
+      if (!key) return;
+      const chatId = messageMap.getChatId(message.id);
+      const target = getWhatsAppKey(chatId, key.id);
 
-      const chatId =
-        resolveMappedChatId(
-          whatsappToDiscord,
-          whatsappMessage.key,
-          getContactAliases
-        ) || whatsappMessage.key.remoteJid;
-      const stateKey = getWhatsAppKey(chatId, whatsappMessage.key.id);
-      const emoji = reaction.emoji.name;
-      const previousForwarded = forwardedDiscordReactions.get(stateKey);
-      if (isRemoval) {
-        if (
-          previousForwarded?.userId !== user.id ||
-          previousForwarded.emoji !== emoji
-        ) {
-          return;
+      // All Discord copies share the linked account's single WhatsApp reaction.
+      const previous = pendingReactions.get(target) || Promise.resolve();
+      const sending = previous.then(async () => {
+        const last = forwardedDiscordReactions.get(target);
+        if (isRemoval && (
+          last?.messageId !== message.id || last.userId !== user.id || last.emoji !== emoji.name
+        )) return;
+
+        await routing.refreshGroup(chatId);
+        const whatsapp = getWhatsApp();
+        if (!whatsapp || !routing.toWhatsApp(chatId, message.channelId)) return;
+        const text = isRemoval ? "" : emoji.name;
+        const cancel = expectEcho(suppressedWhatsAppReactions, `${target}:${text}`);
+        try {
+          await whatsapp.sendMessage(key.remoteJid, { react: { text, key } });
+          if (isRemoval) forwardedDiscordReactions.delete(target);
+          else forwardedDiscordReactions.set(target, {
+            messageId: message.id, userId: user.id, emoji: text,
+          });
+        } catch (error) {
+          cancel();
+          console.error("Discord -> WhatsApp reaction failed:", error);
         }
-        forwardedDiscordReactions.delete(stateKey);
-      } else {
-        forwardedDiscordReactions.set(stateKey, { userId: user.id, emoji });
-      }
-
-      const whatsappText = isRemoval ? "" : emoji;
-      suppressWhatsAppReaction(
-        chatId,
-        whatsappMessage.key.id,
-        whatsappText
-      );
-
+      });
+      pendingReactions.set(target, sending);
       try {
-        await whatsapp.sendMessage(whatsappMessage.key.remoteJid, {
-          react: { text: whatsappText, key: whatsappMessage.key },
-        });
-      } catch (error) {
-        if (previousForwarded) {
-          forwardedDiscordReactions.set(stateKey, previousForwarded);
-        } else {
-          forwardedDiscordReactions.delete(stateKey);
-        }
-        consumeSuppressedWhatsAppReaction(
-          chatId,
-          whatsappMessage.key.id,
-          whatsappText
-        );
-        console.error("Discord -> WhatsApp reaction failed:", error);
+        await sending;
+      } finally {
+        if (pendingReactions.get(target) === sending) pendingReactions.delete(target);
       }
     };
   }
 
-  async function editDiscordMessage(chatId, id, reply, content, files) {
-    const webhook = webhooks.get(whatsappToDiscord.get(chatId));
+  async function editDiscordCopy(chatId, channelId, id, reply, content, patch, isAllowed) {
+    if (!isAllowed()) return;
+    const webhook = webhooks.get(channelId);
     if (webhook && !reply) {
       try {
         await webhook.editMessage(id, {
           content,
           allowedMentions: { parse: [] },
-          ...files,
+          ...patch,
         });
         return;
       } catch (error) {
@@ -355,7 +330,8 @@ function createMessageActionHandlers({
       }
     }
 
-    const message = await fetchDiscordMessage(chatId, id);
+    const message = await fetchDiscordMessage(channelId, id);
+    if (!isAllowed()) return;
     if (!message || message.webhookId) throw new Error("Cannot edit Discord reply");
     const embed = message.embeds[0];
     await message.edit({
@@ -366,144 +342,155 @@ function createMessageActionHandlers({
         footer: { text: "Reply from WhatsApp" },
         timestamp: embed?.timestamp,
       }],
-      ...files,
+      ...patch,
     });
   }
 
-  async function applyWhatsAppEdit(chatId, id, original, message, timestamp) {
-    const previous = original.bridge || {};
-    const revision = timestamp || previous.revision || 0;
-    if (revision < previous.revision || previous.part) return;
-    const channelId = whatsappToDiscord.get(chatId);
-    if (!channelId || (previous.channelId && previous.channelId !== channelId)) return;
-
-    const source = readWhatsAppMessage(baileys, { key: original.key, message }, pushNames);
-    if (!source) return;
-    const digest = fingerprint(source.content);
-    // A caption-only media update may omit the file hash and download path.
-    const previousMedia = previous.media || null;
-    const media = source.hasMedia ? source.mediaId || previousMedia : null;
-    const changedFile = media !== previousMedia;
-    if (digest !== previous.digest || changedFile) {
-      const patch = {};
-      if (changedFile) {
-        patch.attachments = [];
-        if (media) patch.files = await source.files();
-      }
-      await editDiscordMessage(chatId, id, previous.reply, source.content, patch);
-      original.message = { ...message, messageContextInfo: original.message?.messageContextInfo };
-    } else if (revision === previous.revision) {
-      return;
-    }
-    original.bridge = { ...previous, digest, media, revision };
-    messageMap.save(id);
+  function parseWhatsAppUpdate({ key, update }) {
+    const wrapped = update.message?.editedMessage?.message;
+    const protocol = (wrapped || update.message)?.protocolMessage;
+    const edited = protocol?.editedMessage || wrapped;
+    const chatId = getMappedChatId(key);
+    const messageId = protocol?.key?.id || key.id;
+    return { key, update, wrapped, protocol, edited, chatId, messageId };
   }
 
   async function handleWhatsAppMessageUpdates(updates, forwardNew) {
-    for (const { key, update } of updates) {
-      const wrapped = update.message?.editedMessage?.message;
-      const protocol = (wrapped || update.message)?.protocolMessage;
-      const edited = protocol?.editedMessage || wrapped;
-      const chatId =
-        resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ||
-        key.remoteJid;
-      const messageId = protocol?.key?.id || key.id;
-      if (!chatId || !messageId) continue;
-      if (edited && key.fromMe) continue;
-      if (!edited && update.messageStubType !== baileys.WAMessageStubType.REVOKE) continue;
+    const events = updates.map(parseWhatsAppUpdate)
+      .filter(({ chatId, messageId }) => chatId && messageId);
+    // Record the revocation even when every Discord delivery failed.
+    for (const { edited, chatId, messageId, update } of events) {
+      if (!edited && update.messageStubType === baileys.WAMessageStubType.REVOKE) {
+        messageMap.markRevoked(chatId, messageId);
+      }
+    }
 
-      await messageMap.run(getWhatsAppKey(chatId, messageId), async () => {
-        const id = messageMap.getDiscordMessageId(chatId, messageId);
-        const original = messageMap.getWhatsAppMessageById(chatId, messageId);
-        if (!id || !original) {
+    for (const { key, update, wrapped, protocol, edited, chatId, messageId } of events) {
+      if (edited) {
+        if (key.fromMe) continue;
+        await messageMap.run(getWhatsAppKey(chatId, messageId), async () => {
+          if (messageMap.isRevoked(chatId, messageId)) return;
+
+          const source = readWhatsAppMessage(baileys, { key: { ...key, id: messageId }, message: edited }, pushNames);
+          if (!source) return;
+          const digest = fingerprint(source.content);
+          const timestamp = Number(protocol?.timestampMs) || Number(update.messageTimestamp) * 1000;
+          let files;
+          let found = false;
+
+          await forEachCopy(chatId, messageId, (channelId, id) =>
+            messageMap.run(id, async () => {
+              const original = messageMap.getWhatsAppMessageById(chatId, messageId, channelId);
+              if (!original) return;
+              found = true;
+              const previous = original.bridge || {};
+              const revision = timestamp || previous.revision || 0;
+              const isAllowed = () => !messageMap.isRevoked(chatId, messageId) &&
+                routing.toDiscord(chatId, channelId);
+              if (revision < previous.revision || previous.part || !isAllowed()) return;
+
+              const previousMedia = previous.media || null;
+              const media = source.hasMedia ? source.mediaId || previousMedia : null;
+              const changedFile = media !== previousMedia;
+              try {
+                if (digest !== previous.digest || changedFile) {
+                  const patch = {};
+                  if (changedFile) {
+                    patch.attachments = [];
+                    if (media) patch.files = await (files ||= source.files());
+                  }
+                  await editDiscordCopy(chatId, channelId, id, previous.reply, source.content, patch, isAllowed);
+                  if (!isAllowed()) return;
+                  original.message = { ...edited, messageContextInfo: original.message?.messageContextInfo };
+                } else if (revision === previous.revision) {
+                  return;
+                }
+                original.bridge = { ...previous, digest, media, revision };
+                messageMap.save(id);
+              } catch (error) {
+                if (error.code === RESTJSONErrorCodes.UnknownMessage) messageMap.removeMirror(id);
+                else console.error("WhatsApp -> Discord edit failed:", channelId, error);
+              }
+            })
+          );
+
           // Baileys can fold an edit into a new notification before delivery.
-          if (wrapped && !protocol && forwardNew) await forwardNew({ ...update, key, message: wrapped });
-          return;
-        }
-        try {
-          if (edited) {
-            const timestamp = Number(protocol?.timestampMs) || Number(update.messageTimestamp) * 1000;
-            await applyWhatsAppEdit(chatId, id, original, edited, timestamp);
-          } else {
-            messageMap.unlinkDiscordMessage(id);
-            const message = await fetchDiscordMessage(chatId, id);
-            await message?.delete();
+          if (!found && wrapped && !protocol && forwardNew && !messageMap.isRevoked(chatId, messageId)) {
+            await forwardNew({ ...update, key, message: wrapped });
           }
-        } catch (error) {
-          if (error.code === RESTJSONErrorCodes.UnknownMessage) messageMap.unlinkDiscordMessage(id);
-          else console.error("WhatsApp -> Discord update failed:", error.message);
-        }
-      });
+        });
+        continue;
+      }
+
+      if (update.messageStubType !== baileys.WAMessageStubType.REVOKE) continue;
+      forwardedDiscordReactions.delete(getWhatsAppKey(chatId, messageId));
+      await forEachCopy(chatId, messageId, (channelId, id) =>
+        messageMap.run(id, async () => {
+          // Unlink before Discord can echo this deletion back to WhatsApp.
+          messageMap.unlinkDiscordMessage(id);
+          whatsappReactions.delete(id);
+          if (!routing.toDiscord(chatId, channelId)) return;
+          try {
+            const message = await fetchDiscordMessage(channelId, id);
+            if (message && routing.toDiscord(chatId, channelId)) await message.delete();
+          } catch (error) {
+            if (error.code !== RESTJSONErrorCodes.UnknownMessage) {
+              console.error("WhatsApp -> Discord delete failed:", channelId, error);
+            }
+          }
+        })
+      );
     }
   }
 
   async function handleWhatsAppReactions(reactions) {
     for (const { key, reaction } of reactions) {
-      const chatId =
-        resolveMappedChatId(whatsappToDiscord, key, getContactAliases) ||
-        key.remoteJid;
+      const chatId = getMappedChatId(key);
       if (!chatId || !key.id) continue;
 
       const text = reaction.text || "";
       if (
         reaction.key?.fromMe &&
-        consumeSuppressedWhatsAppReaction(chatId, key.id, text)
+        consumeEcho(suppressedWhatsAppReactions, `${getWhatsAppKey(chatId, key.id)}:${text}`)
       ) {
         continue;
       }
 
-      const discordMessageId = messageMap.getDiscordMessageId(
-        chatId,
-        key.id
-      );
-      if (!discordMessageId) continue;
-
-      const stateKey = getWhatsAppKey(chatId, key.id);
-      const reactionsBySender = whatsappReactions.get(stateKey) || new Map();
       const rawSenderId = isContactJid(reaction.key?.remoteJid)
-        ? reaction.key?.remoteJidAlt || reaction.key?.remoteJid
-        : reaction.key?.participantAlt ||
-          reaction.key?.participant ||
-          reaction.key?.remoteJidAlt ||
-          reaction.key?.remoteJid;
+        ? reaction.key.remoteJidAlt || reaction.key.remoteJid
+        : reaction.key?.participantAlt || reaction.key?.participant ||
+          reaction.key?.remoteJidAlt || reaction.key?.remoteJid;
       const senderId =
         (isContactJid(rawSenderId) && getContactAliases?.(rawSenderId)?.[0]) ||
         rawSenderId ||
         "unknown";
-      const previousText = reactionsBySender.get(senderId);
+      await forEachCopy(chatId, key.id, async (channelId, id) => {
+        const isAllowed = () => routing.toDiscord(chatId, channelId);
+        if (!isAllowed()) return;
+        const bySender = whatsappReactions.get(id) || new Map();
+        const previous = bySender.get(senderId);
+        if (previous === text || (!text && !previous)) return;
+        try {
+          const message = await fetchDiscordMessage(channelId, id);
+          if (!message || !isAllowed()) return;
 
-      try {
-        const message = await fetchDiscordMessage(
-          chatId,
-          discordMessageId
-        );
-        if (!message) continue;
-
-        if (text && previousText && previousText !== text) {
-          reactionsBySender.delete(senderId);
-          if (![...reactionsBySender.values()].includes(previousText)) {
-            await removeDiscordReaction(message, previousText);
+          if (previous) {
+            const shared = [...bySender].some(([sender, emoji]) =>
+              sender !== senderId && emoji === previous
+            );
+            if (!shared) await removeDiscordReaction(message, previous);
+            bySender.delete(senderId);
+            if (!bySender.size) whatsappReactions.delete(id);
           }
+          if (text && isAllowed()) {
+            await message.react(text);
+            bySender.set(senderId, text);
+            whatsappReactions.set(id, bySender);
+          }
+        } catch (error) {
+          console.error("WhatsApp -> Discord reaction failed:", channelId, error);
         }
-
-        if (text) {
-          reactionsBySender.set(senderId, text);
-          whatsappReactions.set(stateKey, reactionsBySender);
-          await message.react(text);
-        } else if (previousText) {
-          reactionsBySender.delete(senderId);
-          if (reactionsBySender.size) {
-            whatsappReactions.set(stateKey, reactionsBySender);
-          } else {
-            whatsappReactions.delete(stateKey);
-          }
-          if (![...reactionsBySender.values()].includes(previousText)) {
-            await removeDiscordReaction(message, previousText);
-          }
-        }
-      } catch (error) {
-        console.error("WhatsApp -> Discord reaction failed:", error);
-      }
+      });
     }
   }
 
