@@ -1,5 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createMessageMap } = require("../src/helpers/message-map");
 const { StickerFormatType } = require("discord.js");
 const sharp = require("sharp");
 
@@ -20,13 +24,12 @@ function createHarness(overrides = {}) {
       };
     },
   };
-  const messageMap = {
-    getWhatsAppMessage(id) {
-      return id === "reply-target" ? quoted : undefined;
-    },
-    link(...args) {
-      links.push(args);
-    },
+  const messageMap = createMessageMap();
+  messageMap.link("reply-target", "chat-a", quoted);
+  const link = messageMap.link;
+  messageMap.link = (...args) => {
+    links.push(args);
+    link(...args);
   };
   const handler = createDiscordMessageHandler({
     discordGuildId: "guild-a",
@@ -132,16 +135,19 @@ test("converts Discord Markdown before forwarding text", async () => {
   assert.equal(calls[0].payload.text, "_*Alice*_\n*bold* _italic_ ~gone~");
 });
 
+function mappedText(message, header = true) {
+  const messageMap = createMessageMap();
+  messageMap.link("discord-1", "chat-a", { ...message, bridge: { part: "text", header } });
+  return messageMap;
+}
+
 test("forwards Discord edits to the mapped WhatsApp message", async () => {
   const mapped = {
     key: { remoteJid: "chat-a", id: "wa-text" },
     message: { extendedTextMessage: { text: "_*Alice*_\nhello" } },
   };
   const { calls, handler } = createHarness({
-    messageMap: {
-      getWhatsAppMessage: () => mapped,
-      link: () => {},
-    },
+    messageMap: mappedText(mapped),
   });
 
   await handler.handleUpdate(null, discordMessage({
@@ -159,6 +165,133 @@ test("forwards Discord edits to the mapped WhatsApp message", async () => {
   }]);
 });
 
+test("replaying a caption edit after restart does not resend the attachment", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+  const file = path.join(dir, "links.sqlite");
+  let messageMap = createMessageMap(file);
+  t.after(() => {
+    messageMap.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const { handler, calls, whatsapp } = createHarness({ messageMap });
+  const photo = { id: "1", url: "https://example.test/1.png", contentType: "image/png" };
+  const original = discordMessage({ attachments: new Map([[photo.id, photo]]) });
+  const edit = { ...original, content: "today", cleanContent: "today", editedTimestamp: 3000 };
+  await handler(original);
+  await handler.handleUpdate(original, edit);
+  messageMap.close();
+
+  messageMap = createMessageMap(file);
+  const restarted = createHarness({ messageMap, getWhatsApp: () => whatsapp });
+  await restarted.handler.handleUpdate(null, edit);
+  await restarted.handler.handleUpdate(null, { ...original, editedTimestamp: 2000 });
+  const next = { ...edit, content: "tomorrow", cleanContent: "tomorrow", editedTimestamp: 4000 };
+  await restarted.handler.handleUpdate(null, next);
+
+  const key = { remoteJid: "chat-a", id: "sent-1" };
+  assert.deepEqual(calls.map(({ payload }) => payload), [
+    { text: "_*Alice*_\nhello" },
+    { image: { url: photo.url }, mimetype: "image/png" },
+    { text: "_*Alice*_\ntoday", edit: key },
+    { text: "_*Alice*_\ntomorrow", edit: key },
+  ]);
+  assert.equal(messageMap.getDiscordMessageId("chat-a", "sent-2"), original.id);
+});
+
+test("concurrent Discord updates send only the new attachment and revoke the old one", async () => {
+  const messageMap = createMessageMap();
+  const { handler, calls } = createHarness({ messageMap });
+  const photo = (id) => [id, { contentType: "image/png", url: `https://example.test/${id}` }];
+  const before = discordMessage({ attachments: new Map([photo("a"), photo("b")]) });
+  const after = { ...before, attachments: new Map([photo("b"), photo("c")]), editedTimestamp: 2000 };
+  await handler(before);
+  await Promise.all([
+    handler.handleUpdate(before, { id: before.id, partial: true, fetch: async () => after }),
+    handler.handleUpdate(before, after),
+  ]);
+
+  const updates = calls.slice(3).map(({ payload }) => payload);
+  assert.equal(updates.length, 2);
+  assert.equal(updates.find((payload) => payload.delete).delete.id, "sent-2");
+  assert.equal(updates.find((payload) => payload.image).image.url, "https://example.test/c");
+  assert.equal(messageMap.getDiscordMessageId("chat-a", "sent-2"), undefined);
+  assert.equal(messageMap.getDiscordMessageId("chat-a", "sent-3"), before.id);
+});
+
+test("the bridge's own revoke doesn't look like a deletion on WhatsApp", async (t) => {
+  const messageMap = createMessageMap();
+  const { handler, whatsapp } = createHarness({ messageMap });
+  const photo = ["a", { contentType: "image/png", url: "https://example.test/a" }];
+  const before = discordMessage({ attachments: new Map([photo]) });
+  const after = { ...before, attachments: new Map(), editedTimestamp: 2000 };
+  await handler(before);
+  const linked = () => messageMap.getDiscordMessageId("chat-a", "sent-2");
+  t.mock.method(console, "error", () => {});
+
+  const seen = [];
+  whatsapp.sendMessage = async () => { seen.push(linked()); throw new Error("offline"); };
+  await handler.handleUpdate(before, after);
+  assert.equal(linked(), before.id);
+  whatsapp.sendMessage = async () => { seen.push(linked()); };
+  await handler.handleUpdate(before, after);
+  assert.deepEqual(seen, [undefined, undefined]);
+  assert.equal(linked(), undefined);
+});
+
+test("a grouped photo gets its own caption without editing or revoking the photo", async () => {
+  const messageMap = createMessageMap();
+  const { handler, calls } = createHarness({ messageMap });
+  await handler(discordMessage());
+  const photo = discordMessage({
+    id: "photo", content: "", cleanContent: "",
+    attachments: new Map([["a", { contentType: "image/png", url: "https://example.test/a" }]]),
+  });
+  await handler(photo);
+  const caption = { ...photo, content: "hi", cleanContent: "hi" };
+  await handler.handleUpdate(photo, caption);
+  await handler.handleUpdate(caption, photo);
+  await handler.handleUpdate(photo, caption);
+  assert.deepEqual(calls.slice(2).map(({ payload }) => payload), [
+    { text: "hi" }, { delete: { remoteJid: "chat-a", id: "sent-3" } }, { text: "hi" },
+  ]);
+  assert.equal(messageMap.getWhatsAppMessage("photo").key.id, "sent-2");
+});
+
+test("a failed replacement can be retried on a media-only message", async (t) => {
+  const { handler, calls, whatsapp } = createHarness();
+  const photo = (id) => discordMessage({
+    id: "photo", content: "", cleanContent: "",
+    attachments: new Map([[id, { contentType: "image/png", url: `https://example.test/${id}` }]]),
+  });
+  await handler(discordMessage());
+  await handler(photo("a"));
+  t.mock.method(console, "error", () => {});
+  const send = whatsapp.sendMessage;
+  whatsapp.sendMessage = (chat, payload) => {
+    if (payload.image) throw new Error("offline");
+    return send(chat, payload);
+  };
+  await handler.handleUpdate(photo("a"), photo("b"));
+  whatsapp.sendMessage = send;
+  await handler.handleUpdate(photo("a"), photo("b"));
+  assert.deepEqual(calls.filter(({ payload }) => payload.image).map(({ payload }) => payload.image.url), [
+    "https://example.test/a", "https://example.test/b",
+  ]);
+});
+
+test("a preview of the same Discord file does not upload it twice", async () => {
+  const { handler, calls } = createHarness();
+  const url = "https://cdn.discordapp.com/attachments/22/99/one.png";
+  const original = discordMessage({
+    attachments: new Map([["99", { url, contentType: "image/png" }]]),
+  });
+  await handler(original);
+  const enriched = { ...original, embeds: [{ image: { url: `${url}?ex=123` } }] };
+  await handler.handleUpdate(original, enriched);
+  await handler.handleUpdate(null, enriched);
+  assert.equal(calls.length, 2);
+});
+
 const lateGifLink = "https://media.discordapp.net/attachments/1/2/hush.gif";
 const lateGifEmbed = {
   url: lateGifLink,
@@ -173,7 +306,7 @@ test("sends a GIF preview Discord adds after the message as a WhatsApp GIF", asy
   };
   const { calls, handler } = createHarness({
     convertGif,
-    messageMap: { getWhatsAppMessage: () => mapped, link: () => {} },
+    messageMap: mappedText(mapped),
   });
   const posted = discordMessage({ content: lateGifLink, cleanContent: lateGifLink, embeds: [] });
 
@@ -186,13 +319,12 @@ test("sends a GIF preview Discord adds after the message as a WhatsApp GIF", asy
   );
 
   assert.deepEqual(calls.map(({ payload }) => payload), [
-    { text: "_*Alice*_", edit: mapped.key },
     convertedGif,
+    { text: "_*Alice*_", edit: mapped.key },
   ]);
 });
 
 test("waits for the text to reach WhatsApp before applying an early GIF preview", async () => {
-  const { createMessageMap } = require("../src/helpers/message-map");
   let releaseText;
   const textSent = new Promise((resolve) => {
     releaseText = resolve;
@@ -217,8 +349,8 @@ test("waits for the text to reach WhatsApp before applying an early GIF preview"
 
   assert.deepEqual(calls.map(({ payload }) => payload), [
     { text: `_*Alice*_\n${lateGifLink}` },
-    { text: "_*Alice*_", edit: { remoteJid: "chat-a", id: "sent-1" } },
     convertedGif,
+    { text: "_*Alice*_", edit: { remoteJid: "chat-a", id: "sent-1" } },
   ]);
 });
 
@@ -229,7 +361,7 @@ test("deletes a link-only WhatsApp message once its GIF preview arrives", async 
   };
   const { calls, handler } = createHarness({
     convertGif,
-    messageMap: { getWhatsAppMessage: () => mapped, link: () => {} },
+    messageMap: mappedText(mapped, false),
   });
   const posted = discordMessage({ content: lateGifLink, cleanContent: lateGifLink, embeds: [] });
 
@@ -238,8 +370,8 @@ test("deletes a link-only WhatsApp message once its GIF preview arrives", async 
   );
 
   assert.deepEqual(calls.map(({ payload }) => payload), [
-    { delete: mapped.key },
     convertedGif,
+    { delete: mapped.key },
   ]);
 });
 

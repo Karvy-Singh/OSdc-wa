@@ -1,4 +1,10 @@
+const {
+  isContactJid,
+  isGroupJid,
+  resolveMappedChatId,
+} = require("./helpers/bridge-control");
 const { renderLottieGif } = require("./helpers/lottie");
+const { fingerprint } = require("./helpers/message-map");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
 const { renderWebpSticker } = require("./helpers/sticker");
 
@@ -29,104 +35,44 @@ function formatContactCard(contact) {
     ...values("EMAIL").map((email) => `Email: ${email}`),
   ].join("\n");
 }
-function createWhatsAppMessageHandler({
-  baileys,
-  discord,
-  webhooks,
-  whatsapp,
-  whatsappToDiscord,
-  messageMap,
-  pushNames = new Map(),
-  invalidateDiscordSenderContext = () => { },
-}) {
-  return async function handleWhatsAppMessage(whatsappMessage) {
-    const chatId = whatsappMessage.key.remoteJid;
-    const discordChannelId = whatsappToDiscord.get(chatId);
-    if (!discordChannelId) return;
-    const webhook = webhooks.get(discordChannelId);
-    if (!webhook) return;
 
-    if (whatsappMessage.pushName) {
-      const senderJids = whatsappMessage.key.participant
-        ? [whatsappMessage.key.participant, whatsappMessage.key.participantAlt]
-        : [chatId, whatsappMessage.key.remoteJidAlt];
-      for (const jid of senderJids) {
-        if (jid) pushNames.set(jid, whatsappMessage.pushName);
-      }
+function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map()) {
+  let message = baileys.normalizeMessageContent(whatsappMessage.message);
+  const isLottieSticker = Boolean(message?.lottieStickerMessage?.message);
+  if (isLottieSticker) {
+    message = baileys.normalizeMessageContent(message.lottieStickerMessage.message);
+  }
+  if (message?.reactionMessage || message?.encReactionMessage) return;
+  const type = baileys.getContentType(message);
+  if (!type) return;
+
+  const body = message[type];
+  const hasMedia = MEDIA_TYPES.has(type);
+  let content = message.conversation ?? body?.text ?? body?.caption ??
+    body?.selectedDisplayText ?? body?.title ?? "";
+  if (type === "contactMessage" || type === "contactsArrayMessage") {
+    const contacts = type === "contactMessage"
+      ? [body]
+      : Array.isArray(body?.contacts) ? body.contacts : [];
+    content = contacts.map(formatContactCard).join("\n\n") || "Contact card unavailable";
+  }
+  for (const mentionedJid of body?.contextInfo?.mentionedJid || []) {
+    const pushName = pushNames.get(mentionedJid);
+    if (pushName) {
+      const mention = `@${mentionedJid.split("@")[0].split(":")[0]}`;
+      content = content.split(mention).join(`@${pushName}`);
     }
+  }
+  if (!content && !hasMedia) return;
 
-    if (whatsappMessage.key.fromMe) {
-      const isBridgeOutput = messageMap.getDiscordMessageId(
-        chatId,
-        whatsappMessage.key.id
-      );
-      if (!isBridgeOutput) invalidateDiscordSenderContext(chatId);
-      return;
-    }
-
-    let message = baileys.normalizeMessageContent(whatsappMessage.message);
-    const isLottieSticker = Boolean(message?.lottieStickerMessage?.message);
-    if (isLottieSticker) {
-      message = baileys.normalizeMessageContent(
-        message.lottieStickerMessage.message
-      );
-    }
-    if (message?.reactionMessage || message?.encReactionMessage) return;
-
-    const type = baileys.getContentType(message);
-
-
-
-    if (!type) return;
-
-    const body = message[type];
-
-    let content =
-    message.conversation ||
-    body?.text ||
-    body?.caption ||
-    body?.selectedDisplayText ||
-      body?.title ||
-      "";
-    if (type === "contactMessage" || type === "contactsArrayMessage") {
-      const contacts = type === "contactMessage"
-        ? [body]
-        : Array.isArray(body?.contacts) ? body.contacts : [];
-      content = contacts.map(formatContactCard).join("\n\n") || "Contact card unavailable";
-    }
-    for (const mentionedJid of body?.contextInfo?.mentionedJid || []) {
-      const pushName = pushNames.get(mentionedJid);
-      if (pushName) {
-        const mention = `@${mentionedJid.split("@")[0].split(":")[0]}`;
-        content = content.split(mention).join(`@${pushName}`);
-      }
-    }
-    content = whatsappToDiscordMarkdown(content);
-    const hasMedia = MEDIA_TYPES.has(type);
-    if (!content && !hasMedia) return;
-
-    invalidateDiscordSenderContext(chatId);
-
-    try {
-      const senderId =
-        whatsappMessage.key.participantAlt ||
-        whatsappMessage.key.participant ||
-        whatsappMessage.key.remoteJidAlt ||
-        chatId;
-      const senderName =
-        whatsappMessage.pushName || senderId.split("@")[0] || "Unknown";
-      const quotedDiscordMessageId = messageMap.getDiscordMessageId(
-        chatId,
-        body?.contextInfo?.stanzaId
-      );
-      const avatarURL = await whatsapp
-        .profilePictureUrl(senderId, "image")
-        .catch(() => undefined);
-      const messageTimestamp = Number(whatsappMessage.messageTimestamp);
-      const timestamp = Number.isFinite(messageTimestamp) && messageTimestamp > 0
-        ? new Date(messageTimestamp * 1000).toISOString()
-        : undefined;
-
+  const file = body?.fileSha256 || body?.fileEncSha256 ||
+    (body?.directPath || body?.url)?.split("?")[0];
+  return {
+    body,
+    content: whatsappToDiscordMarkdown(content),
+    hasMedia,
+    mediaId: hasMedia && file ? `${type}:${fingerprint(file)}` : undefined,
+    async files() {
       const files = [];
       if (hasMedia) {
         let downloadMessage = isLottieSticker
@@ -174,8 +120,8 @@ function createWhatsAppMessageHandler({
               convertedSticker = true;
             }
           }
-        }  else if (type === "stickerMessage") {
-           try {
+        } else if (type === "stickerMessage") {
+          try {
             attachment = await renderWebpSticker(media, body.isAnimated);
             mimeType = body.isAnimated ? "image/gif" : "image/png";
             extension = body.isAnimated ? "gif" : "png";
@@ -192,6 +138,105 @@ function createWhatsAppMessageHandler({
             `whatsapp-${whatsappMessage.key.id}.${extension}`,
         });
       }
+      return files;
+    },
+  };
+}
+
+function createWhatsAppMessageHandler({
+  baileys,
+  discord,
+  webhooks,
+  whatsapp,
+  whatsappToDiscord,
+  messageMap,
+  pushNames = new Map(),
+  invalidateDiscordSenderContext = () => { },
+  getContactAliases,
+}) {
+  return async function handleWhatsAppMessage(whatsappMessage) {
+    const rawChatId = whatsappMessage.key.remoteJid;
+    const chatId = resolveMappedChatId(
+      whatsappToDiscord,
+      whatsappMessage.key,
+      getContactAliases
+    );
+    const discordChannelId = chatId ? whatsappToDiscord.get(chatId) : undefined;
+    if (!discordChannelId) return;
+    const webhook = webhooks.get(discordChannelId);
+    if (!webhook) return;
+
+    const isGroupChat =
+      isGroupJid(rawChatId) ||
+      (!isContactJid(rawChatId) && Boolean(whatsappMessage.key.participant));
+
+    if (whatsappMessage.pushName) {
+      const senderJids = isGroupChat
+        ? [whatsappMessage.key.participant, whatsappMessage.key.participantAlt]
+        : !whatsappMessage.key.fromMe
+          ? [
+              rawChatId,
+              whatsappMessage.key.remoteJidAlt,
+              ...(getContactAliases?.(rawChatId) || []),
+            ]
+          : [];
+      for (const jid of senderJids) {
+        if (jid) pushNames.set(jid, whatsappMessage.pushName);
+      }
+    }
+
+    if (messageMap.wasForwarded(chatId, whatsappMessage.key.id)) return;
+    if (whatsappMessage.key.fromMe) {
+      invalidateDiscordSenderContext(chatId);
+      return;
+    }
+
+    const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
+    if (!source) return;
+    const { content, body } = source;
+    invalidateDiscordSenderContext(chatId);
+
+    try {
+      const contactAliases = !isGroupChat
+        ? getContactAliases?.(rawChatId) || []
+        : [];
+      const preferredPnJid = [
+        whatsappMessage.key.remoteJidAlt,
+        rawChatId,
+        chatId,
+        ...contactAliases,
+      ].find((jid) => jid?.endsWith("@s.whatsapp.net"));
+      const senderId = isGroupChat
+        ? whatsappMessage.key.participantAlt ||
+          whatsappMessage.key.participant ||
+          chatId
+        : preferredPnJid ||
+          whatsappMessage.key.remoteJidAlt ||
+          rawChatId ||
+          chatId;
+      const aliasPushName = contactAliases
+        .map((jid) => pushNames.get(jid))
+        .find(Boolean);
+      const senderName =
+        whatsappMessage.pushName ||
+        pushNames.get(senderId) ||
+        pushNames.get(rawChatId) ||
+        pushNames.get(chatId) ||
+        aliasPushName ||
+        senderId.split("@")[0] ||
+        "Unknown";
+      const quotedDiscordMessageId = messageMap.getDiscordMessageId(
+        chatId,
+        body?.contextInfo?.stanzaId
+      );
+      const avatarURL = await whatsapp
+        .profilePictureUrl(senderId, "image")
+        .catch(() => undefined);
+      const messageTimestamp = Number(whatsappMessage.messageTimestamp);
+      const timestamp = Number.isFinite(messageTimestamp) && messageTimestamp > 0
+        ? new Date(messageTimestamp * 1000).toISOString()
+        : undefined;
+      const files = await source.files();
 
       let sentMessage;
       if (quotedDiscordMessageId) {
@@ -227,11 +272,20 @@ function createWhatsAppMessageHandler({
         });
       }
 
-      messageMap.link(sentMessage.id, chatId, whatsappMessage);
+      messageMap.link(sentMessage.id, chatId, {
+        ...whatsappMessage,
+        bridge: {
+          channelId: discordChannelId,
+          reply: Boolean(quotedDiscordMessageId),
+          digest: fingerprint(content),
+          media: source.hasMedia ? source.mediaId || "unknown" : null,
+          revision: messageTimestamp * 1000 || 0,
+        },
+      });
     } catch (error) {
       console.error("WhatsApp -> Discord failed:", error);
     }
   };
 }
 
-module.exports = { createWhatsAppMessageHandler };
+module.exports = { createWhatsAppMessageHandler, readWhatsAppMessage };

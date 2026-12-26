@@ -1,6 +1,6 @@
 # OSdc-wa
 
-A self-hosted, two-way bridge between WhatsApp groups and Discord channels.
+A self-hosted, two-way bridge between WhatsApp groups or one-to-one contact chats and Discord channels.
 
 WhatsApp is connected as a linked device through
 [Baileys](https://github.com/WhiskeySockets/Baileys). Discord uses a bot for
@@ -14,7 +14,7 @@ as the name and about of the repo suggests, but it **works on any discord server
 ## Features
 
 - Two-way message bridging: WhatsApp to Discord and Discord to WhatsApp
-- Multiple WhatsApp group-to-Discord channel mappings
+- Multiple WhatsApp group and one-to-one contact chat-to-Discord channel mappings
 - Sender names and profile pictures on Discord, with Discord display names on
   WhatsApp and 30-second grouping for consecutive messages from the same sender
 - Text and common bold, italic, bold-italic, and strikethrough formatting in
@@ -25,7 +25,8 @@ as the name and about of the repo suggests, but it **works on any discord server
 - WhatsApp video notes to Discord, plus Discord embeds and forwarded-message
   snapshots to WhatsApp
 - Replies in both directions while preserving the original message reference
-- Text edits, message deletions, and WhatsApp revocations in both directions
+- Text and caption edits, attachment changes, message deletions, and WhatsApp
+  revocations in both directions
 - Unicode reaction additions and removals in both directions
 - Pin and unpin changes in both directions
 - WhatsApp mentions displayed with known contact names when available
@@ -54,7 +55,7 @@ Few Snippets of how it looks:
 - Node.js 22 or newer
 - ffmpeg with libx264 (`sudo apt install ffmpeg`) so Discord GIFs play as GIFs on WhatsApp; without it they arrive as files
 - A Discord server where you can add a bot and create webhooks
-- A WhatsApp account that can join the group being bridged
+- A WhatsApp account that can join the group or message the contact being bridged
 - A machine that can remain running and connected to the internet
 
 ## Discord setup
@@ -122,9 +123,17 @@ Discord channel ID. Also map each Discord channel ID to the webhook created in
 that same channel:
 
 ```dotenv
-BRIDGE_MAP={"120000000000000000@g.us":"111111111111111111","120000000000000001@g.us":"222222222222222222"}
+BRIDGE_MAP={"120000000000000000@g.us":"111111111111111111","15551234567@s.whatsapp.net":"222222222222222222"}
 DISCORD_WEBHOOK_URLS={"111111111111111111":"https://discord.com/api/webhooks/111/token-a","222222222222222222":"https://discord.com/api/webhooks/222/token-b"}
 ```
+
+Both group JIDs (`@g.us`) and one-to-one contact JIDs (`@s.whatsapp.net` or `@lid`)
+are supported. You can also manage mappings at runtime through the private
+control socket (`CONTROL_SOCKET_PATH`): `GET /v1/state` lists discovered
+`groups` and `contacts` separately alongside current `mappings`, `POST /v1/mappings`
+accepts a discovered group or contact `chatId` with a Discord `channelId`, and
+`DELETE /v1/mappings/:chatId` removes a mapping. Unknown or malformed JIDs are
+rejected.
 
 Both values must be valid JSON, with double quotes around every ID and URL.
 Each Discord channel needs an entry in `DISCORD_WEBHOOK_URLS` to receive
@@ -143,17 +152,66 @@ only needs to be scanned once. This directory and `.env` are ignored by Git.
 Treat both as secrets and include the credentials directory when backing up or
 moving the service.
 
-## Limitations
+## Edits and restarts
 
-The bridge keeps message links in memory, up to the latest 10,000 Discord
-messages. Restarting the process clears those links, so replies and actions on
-older messages cannot be mirrored after a restart. New messages continue to
-work normally.
+Discord text and files arrive as separate WhatsApp messages. Editing the
+caption updates the text, not the file. WhatsApp cannot replace a file in
+place, so the bridge sends new attachments and embed previews first, then
+tries to revoke the removed ones. WhatsApp may refuse old edits or revokes.
+
+A WhatsApp caption edit updates the Discord post or reply embed without
+uploading the file again. An empty caption clears the text. A different file
+replaces the attachment; a text-only replacement removes it. Repeated updates
+and older revisions are ignored. Edits with the same timestamp are processed
+in arrival order, so a late preview can still be added.
+
+The last 10,000 Discord message links stay in memory by default. To keep
+edits working after restart, set `MESSAGE_MAP_PATH=auth_info_baileys/message-map.sqlite`
+in `.env` on Node.js 22.13+ with built-in SQLite. Use one private database
+per bridge. It holds IDs, edit fingerprints, and the per-message secrets
+Baileys needs for encrypted edits, **not** captions or files. Protect it like
+the session itself (owner-only `0600` on Unix, private directory on Windows).
+The bridge falls back to memory if it cannot open the store. Restored links
+do not include the message body needed for WhatsApp quote previews.
+
+A deleted message keeps only its ID, so WhatsApp sending it or an old edit
+again does not bring it back. After a restart, this also needs
+`MESSAGE_MAP_PATH`.
+
+## Limitations
 
 Discord custom emoji reactions cannot be represented by WhatsApp. In addition,
 all Discord users act through the one connected WhatsApp account, and WhatsApp
 allows that account one reaction per message. The latest reaction forwarded
 from Discord therefore replaces the previous one.
+
+### Contact chats, privacy, and identity limitations
+
+- **Contact discovery:** Unlike groups (which are fetched via
+  `groupFetchAllParticipating()`), WhatsApp does not expose a single full
+  address-book fetch API to linked devices. Contacts are discovered from
+  Baileys history sync, contact/chat events, and direct messages observed while
+  the bridge is connected. A contact must be discovered before it can be mapped
+  through the control API.
+- **JID variants (`@s.whatsapp.net` vs `@lid`):** WhatsApp may identify a
+  contact by phone-number JID (`<number>@s.whatsapp.net`) or a
+  privacy-preserving LID (`<id>@lid`). Control state exposes each discovered
+  contact's canonical `id` along with any known `phoneNumber` or `lid` alias.
+  Broadcast (`@broadcast`), newsletter (`@newsletter`), device-suffixed,
+  unknown, and malformed JIDs are rejected.
+- **Single linked WhatsApp identity:** Every Discord user posting in a channel
+  mapped to a one-to-one contact chat sends through the single linked WhatsApp
+  account (with their Discord display name prepended). Messages sent directly
+  from the linked WhatsApp account (`fromMe`) are ignored by
+  WhatsApp-to-Discord forwarding to prevent loops, so self-chat ("Message
+  Yourself") is not supported for two-way bridging.
+- **Privacy settings:** Contact display names and profile pictures depend on
+  what the contact's WhatsApp privacy settings share with linked devices. When
+  unavailable, the bridge falls back to the contact's push name or JID user
+  part and omits the avatar.
+- **Group-only features:** Group metadata and participant-specific behavior
+  (such as `participantCount` and group participant resolution) apply only to
+  `@g.us` groups and are not applied to one-to-one contact chats.
 
 Discord polls are forwarded as WhatsApp polls, but votes are not synced. WhatsApp
 votes do not change the Discord poll, and Discord votes do not appear on WhatsApp.
@@ -223,5 +281,5 @@ QR code. Deleting this directory intentionally removes the saved session.
 
 **Edits, replies, reactions, or pins do not mirror for an older message**
 
-Message relationships are held in memory and only exist for messages observed
-during the current process run. Restarting the service clears them.
+Check `MESSAGE_MAP_PATH` and the startup logs. Messages sent before storage
+was enabled, evicted links, and deleted messages cannot be recovered.
