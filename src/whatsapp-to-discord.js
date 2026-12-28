@@ -367,6 +367,7 @@ function createWhatsAppMessageHandler({
             whatsappId: whatsappMessageId,
             channelId,
             question: poll.question.text,
+            postedAt: Number(whatsappMessage.messageTimestamp) * 1000 || undefined,
             secret: whatsappMessage.message?.messageContextInfo?.messageSecret ??
               baileys.normalizeMessageContent(whatsappMessage.message)
                 ?.messageContextInfo?.messageSecret,

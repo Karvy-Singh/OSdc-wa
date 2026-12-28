@@ -86,3 +86,22 @@ test("answers the command on WhatsApp without forwarding it", async () => {
   assert.equal(forwarded.length, 0);
   assert.match(sent[0][1].text, /Pizza: 1/);
 });
+
+test("shows the last results of an ended poll without reading Discord", async () => {
+  const { pollResultsText } = require("../src/helpers/poll-command");
+  const pollTracker = createPollTracker();
+  const poll = pollTracker.track({
+    discordId: "d1",
+    whatsappId: "w1",
+    question: "Lunch?",
+    options: ["Pizza"],
+    postedAt: Date.UTC(2020, 0, 1, 10, 30),
+  });
+  poll.votes.discord.set("alice", new Set([0]));
+
+  const text = await pollResultsText({
+    pollTracker, platform: "discord", messageId: "d1",
+  });
+
+  assert.match(text, /Pizza: 1\nTracking ended. Last updated: 2020-01-01 10:30 UTC/);
+});

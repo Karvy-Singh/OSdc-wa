@@ -1,5 +1,6 @@
 const SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const PAGE_SIZE = 100;
+const { POLL_LIFETIME_MS } = require("./poll-tracker");
 
 async function addMirrorVotes(discord, { channelId, discordId }, votes) {
   const channel = await discord.channels.fetch(channelId);
@@ -34,6 +35,7 @@ async function fetchDiscordVotes(discord, poll) {
 async function refreshDiscordVotes(discord, poll) {
   try {
     poll.votes.discord = await fetchDiscordVotes(discord, poll);
+    poll.updatedAt = Date.now();
   } catch (error) {
     console.error("Could not read Discord poll votes:", error.message);
   }
@@ -43,6 +45,12 @@ function startDiscordVoteSync(discord, pollTracker) {
   const timer = setInterval(async () => {
     for (const poll of pollTracker.list()) {
       await refreshDiscordVotes(discord, poll);
+
+      // Read once more just before tracking ends.
+      const remaining = poll.createdAt + POLL_LIFETIME_MS - Date.now();
+      if (remaining <= SYNC_INTERVAL_MS) {
+        setTimeout(() => refreshDiscordVotes(discord, poll), Math.max(remaining - 1000, 0)).unref();
+      }
     }
   }, SYNC_INTERVAL_MS);
   // The timer alone should not keep the process running.

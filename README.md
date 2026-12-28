@@ -286,8 +286,9 @@ from Discord therefore replaces the previous one.
   `@g.us` groups and are not applied to one-to-one contact chats.
 
 Polls are bridged both ways and counted as one poll. Reply to a poll with
-`!poll results` to see the totals. Polls are tracked in memory for 48 hours, so
-they are forgotten on restart. WhatsApp polls with more than 10 options, or an
+`!poll results` to see the totals. Votes are collected for 48 hours
+from when the poll is posted. After that `!poll results` shows the last counts,
+marked as ended. Polls are kept in memory, so they are lost on restart. WhatsApp polls with more than 10 options, or an
 option over 55 characters, arrive on Discord as text. Someone who votes on both
 platforms is counted twice.
 

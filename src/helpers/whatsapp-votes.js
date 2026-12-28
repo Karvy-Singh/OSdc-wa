@@ -24,7 +24,7 @@ function recordWhatsAppVote({ baileys, pollTracker, message, me }) {
   const update = baileys.normalizeMessageContent(message.message)?.pollUpdateMessage;
   if (!update?.vote) return;
   const poll = pollTracker.find("whatsapp", update.pollCreationMessageKey?.id);
-  if (!poll?.secret) return;
+  if (!poll?.secret || pollTracker.isEnded(poll)) return;
 
   const { key } = message;
   const normalize = (jids) => jids.filter(Boolean).map((jid) => baileys.jidNormalizedUser(jid));
@@ -54,6 +54,7 @@ function recordWhatsAppVote({ baileys, pollTracker, message, me }) {
     .map((name, index) => (selected.has(hash(name)) ? index : -1))
     .filter((index) => index >= 0);
   poll.votes.whatsapp.set(voterId, new Set(choices));
+  poll.updatedAt = Date.now();
 }
 
 module.exports = { recordWhatsAppVote };

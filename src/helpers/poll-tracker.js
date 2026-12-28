@@ -3,15 +3,13 @@ const POLL_LIFETIME_MS = 48 * 60 * 60 * 1000;
 function createPollTracker({ now = Date.now } = {}) {
   const polls = new Map();
 
-  function removeExpired() {
-    for (const [key, poll] of polls) {
-      if (now() - poll.createdAt >= POLL_LIFETIME_MS) polls.delete(key);
-    }
+  // An ended poll is kept with its last results, but no longer updated.
+  function isEnded(poll) {
+    return now() - poll.createdAt >= POLL_LIFETIME_MS;
   }
 
   // Both message IDs point to the same poll.
-  function track({ options, ...details }) {
-    removeExpired();
+  function track({ options, postedAt, ...details }) {
     const mirror = { discordId: details.discordId, channelId: details.channelId };
     const existing = polls.get(`whatsapp:${details.whatsappId}`);
     if (existing) {
@@ -23,7 +21,8 @@ function createPollTracker({ now = Date.now } = {}) {
       mirrors: [mirror],
       ...details,
       options: [...options],
-      createdAt: now(),
+      createdAt: postedAt || now(),
+      updatedAt: postedAt || now(),
       votes: { discord: new Map(), whatsapp: new Map() },
     };
     polls.set(`discord:${poll.discordId}`, poll);
@@ -32,7 +31,6 @@ function createPollTracker({ now = Date.now } = {}) {
   }
 
   function find(platform, messageId) {
-    removeExpired();
     return polls.get(`${platform}:${messageId}`);
   }
 
@@ -42,9 +40,9 @@ function createPollTracker({ now = Date.now } = {}) {
     else poll.votes[platform].delete(voterId);
   }
 
+  // Only the polls that still collect votes.
   function list() {
-    removeExpired();
-    return [...new Set(polls.values())];
+    return [...new Set(polls.values())].filter((poll) => !isEnded(poll));
   }
 
   function results(poll) {
@@ -59,7 +57,7 @@ function createPollTracker({ now = Date.now } = {}) {
     return counts;
   }
 
-  return { track, find, list, setVote, results };
+  return { track, find, list, isEnded, setVote, results };
 }
 
 module.exports = { createPollTracker, POLL_LIFETIME_MS };

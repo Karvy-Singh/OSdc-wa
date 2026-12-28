@@ -31,14 +31,17 @@ test("removes a withdrawn vote", () => {
   assert.equal(tracker.results(tracked)[0].votes, 0);
 });
 
-test("forgets polls after 48 hours", () => {
-  let time = 0;
+test("keeps an ended poll, counting 48 hours from when it was posted", () => {
+  let time = 5000;
   const tracker = createPollTracker({ now: () => time });
-  tracker.track(poll);
-  time = POLL_LIFETIME_MS;
+  const tracked = tracker.track({ ...poll, postedAt: 1000 });
+  tracker.setVote(tracked, "discord", "alice", [0]);
+  time = 1000 + POLL_LIFETIME_MS;
 
-  assert.equal(tracker.find("discord", "d1"), undefined);
-  assert.equal(tracker.find("whatsapp", "w1"), undefined);
+  assert.equal(tracker.isEnded(tracked), true);
+  assert.equal(tracker.find("whatsapp", "w1"), tracked);
+  assert.equal(tracker.results(tracked)[0].votes, 1);
+  assert.equal(tracker.list().length, 0);
 });
 test("counts copies in several channels as one poll", () => {
   const tracker = createPollTracker();
