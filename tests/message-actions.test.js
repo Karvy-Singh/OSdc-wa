@@ -6,13 +6,14 @@ const os = require("node:os");
 const path = require("node:path");
 const { createMessageActionHandlers } = require("../src/helpers/message-actions");
 const { createMessageMap } = require("../src/helpers/message-map");
+const { createRoutingPolicy } = require("../src/helpers/routing");
 const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
 function waMessage(id = "wa-1") {
   return { key: { remoteJid: "chat-a", id } };
 }
 
-function createHarness(messageMap = createMessageMap()) {
+function createHarness(messageMap = createMessageMap(), getDirection) {
   const downloads = [];
   const sent = [];
   const deleted = [];
@@ -68,11 +69,8 @@ function createHarness(messageMap = createMessageMap()) {
   const webhooks = new Map([["channel-a", webhook]]);
   const whatsappToDiscord = new Map([["chat-a", ["channel-a"]]]);
   const discordToWhatsApp = new Map([["channel-a", "chat-a"]]);
-  const routing = {
-    refreshGroup() {},
-    toDiscord: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
-    toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
-  };
+  const routing = createRoutingPolicy({ discordToWhatsApp, getDirection });
+  routing.replaceGroups([{ id: "chat-a", announce: false, isCommunityAnnounce: false }]);
   const options = {
     baileys: {
       async downloadMediaMessage({ message }) {
@@ -613,8 +611,8 @@ test("suppresses the WhatsApp echo of a forwarded Discord pin", async () => {
   assert.deepEqual(pinned, []);
 });
 
-function fanOutHarness() {
-  const a = createHarness();
+function fanOutHarness(getDirection) {
+  const a = createHarness(undefined, getDirection);
   const b = createHarness();
   b.channel.id = "channel-b";
   a.channels.set("channel-b", b.channel);
@@ -829,10 +827,13 @@ test("a failed reaction in A cannot erase the newer reaction from B", async (t) 
   assert.deepEqual(a.sent.map(({ payload }) => payload.react.text), ["🎉", ""]);
 });
 
-test("WhatsApp actions skip a blocked mirror and still reach its sibling", async () => {
-  const { a, b, handlers, key } = fanOutHarness();
+test("WhatsApp actions skip a Discord-only mirror and still reach its sibling", async () => {
+  let direction = "both";
+  const { a, b, handlers, key } = fanOutHarness(
+    (chatId, channelId) => channelId === "channel-a" ? direction : "whatsapp-to-discord"
+  );
   await handlers.initializeDiscordPins();
-  a.routing.toDiscord = (chatId, channelId) => chatId === "chat-a" && channelId === "channel-b";
+  direction = "discord-to-whatsapp";
   const react = (text) => ({ key, reaction: { text, key: { participant: "alice" } } });
 
   await handlers.handleWhatsAppMessageUpdates([{
@@ -855,8 +856,11 @@ test("WhatsApp actions skip a blocked mirror and still reach its sibling", async
   assert.equal(a.messageMap.getWhatsAppMessage("discord-2"), undefined);
 });
 
-test("Discord actions use the source channel policy and blocked deletes unlink locally", async () => {
-  const { a, b, handlers, key } = fanOutHarness();
+test("Discord actions honor one-way mappings and blocked deletes unlink locally", async () => {
+  let direction = "both";
+  const { a, b, handlers, key } = fanOutHarness(
+    (chatId, channelId) => channelId === "channel-a" ? direction : "discord-to-whatsapp"
+  );
   await handlers.initializeDiscordPins();
   const user = { id: "alice" };
   const react = (id, channelId) => ({
@@ -867,7 +871,7 @@ test("Discord actions use the source channel policy and blocked deletes unlink l
   const reactionB = react("discord-2", "channel-b");
   await handlers.handleDiscordReactionAdd(reactionA, user);
   a.sent.length = 0;
-  a.routing.toWhatsApp = (chatId, channelId) => chatId === "chat-a" && channelId === "channel-b";
+  direction = "whatsapp-to-discord";
 
   a.pinnedIds.add("discord-1");
   await handlers.handleDiscordPinsUpdate(a.channel);
@@ -898,6 +902,14 @@ test("Discord actions use the source channel policy and blocked deletes unlink l
   assert.deepEqual(a.reacted, []);
   assert.deepEqual(b.reacted, []);
   assert.deepEqual(a.sent.map(({ payload }) => payload.type ?? payload.react.text), [1, "👍", ""]);
+
+  const sent = waMessage("sent-b");
+  sent.key.fromMe = true;
+  a.messageMap.link("source-b", "chat-a", sent, "channel-b");
+  await handlers.handleDiscordMessageDelete({
+    id: "source-b", channelId: "channel-b", guildId: "guild-a",
+  });
+  assert.deepEqual(a.sent.at(-1), { chatId: "chat-a", payload: { delete: sent.key } });
 });
 
 test("WhatsApp actions recheck the route after fetching Discord messages", async (t) => {

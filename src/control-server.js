@@ -59,8 +59,7 @@ function createControlServer({ addMapping, getState, removeMapping }) {
           sendJson(response, 400, { error: "Request body must be a JSON object" });
           return;
         }
-        const { chatId, channelId } = body;
-        sendJson(response, 201, await addMapping({ chatId, channelId }));
+        sendJson(response, 201, await addMapping(body));
         return;
       }
 

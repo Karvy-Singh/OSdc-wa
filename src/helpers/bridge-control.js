@@ -314,6 +314,7 @@ function createBridgeController({
           chatId,
           chatType: chatType || "unknown",
           channelId,
+          direction: bridgeMappings.getDirection(chatId, channelId),
           chatName,
           groupName: isGroup ? chatName : null,
           contactName: isContact ? chatName : null,
@@ -323,7 +324,7 @@ function createBridgeController({
     };
   }
 
-  async function addMapping({ chatId, channelId }) {
+  async function addMapping({ chatId, channelId, direction }) {
     if (typeof chatId !== "string" || typeof channelId !== "string") {
       throw badRequest("A WhatsApp chat and Discord channel are required");
     }
@@ -352,7 +353,7 @@ function createBridgeController({
       throw badRequest("That Discord channel is not available");
     }
 
-    const mapping = await bridgeMappings.addMapping({ chatId, channelId });
+    const mapping = await bridgeMappings.addMapping({ chatId, channelId, direction });
     logger.log(`Bridge mapping added: ${chatId} -> ${channelId}`);
     return mapping;
   }

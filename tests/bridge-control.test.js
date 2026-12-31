@@ -132,6 +132,7 @@ async function startControlHarness(t, overrides = {}) {
     controller,
     discordToWhatsApp,
     ensuredWebhooks,
+    getDirection: bridgeMappings.getDirection,
     getGroupFetchCount: () => groupFetchCount,
     port,
     pushNames,
@@ -344,6 +345,7 @@ test("control API maps discovered contacts without invoking group fetch and reje
   assert.deepEqual(state.body.mappings, [
     {
       chatId: "15551234567@s.whatsapp.net",
+      direction: "both",
       chatType: "contact",
       channelId: "222222222222222222",
       chatName: "Alice",
@@ -353,6 +355,7 @@ test("control API maps discovered contacts without invoking group fetch and reje
     },
     {
       chatId: "200000000000000@lid",
+      direction: "both",
       chatType: "contact",
       channelId: "333333333333333333",
       chatName: "Bob",
@@ -362,6 +365,7 @@ test("control API maps discovered contacts without invoking group fetch and reje
     },
     {
       chatId: "120000000000000000@g.us",
+      direction: "both",
       chatType: "group",
       channelId: "111111111111111111",
       chatName: "OSDC Core",
@@ -378,6 +382,24 @@ test("control API maps discovered contacts without invoking group fetch and reje
   );
   assert.equal(removed.statusCode, 200);
   assert.deepEqual(removed.body, { chatId: "15551234567@s.whatsapp.net" });
+});
+
+test("POST updates one direction in place and rejects invalid values", async (t) => {
+  const { port, ensuredWebhooks } = await startControlHarness(t);
+  const pair = { chatId: "120000000000000000@g.us", channelId: "111111111111111111" };
+  const set = (direction) => httpJson(port, "POST", "/v1/mappings", { ...pair, direction });
+  const state = async () => (await httpJson(port, "GET", "/v1/state")).body.mappings[0];
+  for (const direction of ["discord-to-whatsapp", "whatsapp-to-discord", "both"]) {
+    assert.equal((await set(direction)).statusCode, 201);
+    await set();
+    assert.equal((await state()).direction, direction);
+    if (direction === "discord-to-whatsapp") assert.deepEqual(ensuredWebhooks, []);
+  }
+  for (const invalid of ["", null, "unknown", ["both"]]) {
+    assert.equal((await set(invalid)).statusCode, 400);
+  }
+  assert.equal((await state()).direction, "both");
+  assert.deepEqual(ensuredWebhooks, [pair.channelId]);
 });
 
 test("removing one channel keeps the other mapping for the same contact", async (t) => {
@@ -605,7 +627,7 @@ test("routes LID-only events and message actions through discovered PN/LID alias
   const channelId = "222222222222222222";
   const bobChannelId = "333333333333333333";
 
-  const { controller, pushNames, whatsappToDiscord, discordToWhatsApp } =
+  const { controller, pushNames, whatsappToDiscord, discordToWhatsApp, getDirection, port } =
     await startControlHarness(t, {
       initialMappings: [
         [contactJid, channelId],
@@ -707,7 +729,7 @@ test("routes LID-only events and message actions through discovered PN/LID alias
     getContentType: (message) => Object.keys(message || {})[0],
   };
 
-  const routing = createRoutingPolicy({ discordToWhatsApp });
+  const routing = createRoutingPolicy({ discordToWhatsApp, getDirection });
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
     routing,
     baileys,
@@ -753,6 +775,23 @@ test("routes LID-only events and message actions through discovered PN/LID alias
   );
   assert.equal(webhookSends[0].content, "hello via lid only");
   assert.equal(messageMap.getDiscordMessageId(contactJid, "wa-lid-1"), "discord-1");
+
+  // The control API changes the live route, including aliases and existing message links.
+  const setDirection = (direction) => httpJson(port, "POST", "/v1/mappings", {
+    chatId: contactJid, channelId, direction,
+  });
+  await setDirection("discord-to-whatsapp");
+  await handleWhatsAppMessage({
+    message: { conversation: "blocked" },
+    key: { id: "wa-blocked", remoteJid: contactLid, fromMe: false },
+  });
+  await actions.handleWhatsAppMessageUpdates([{
+    key: { id: "wa-lid-1", remoteJid: contactLid, fromMe: false },
+    update: { message: { editedMessage: { message: { conversation: "blocked edit" } } } },
+  }]);
+  await setDirection("both");
+  assert.equal(webhookSends.length, 1);
+  assert.equal(webhookEdits.length, 0);
 
   // LID-only edit resolves to the mapped contact chat.
   await actions.handleWhatsAppMessageUpdates([

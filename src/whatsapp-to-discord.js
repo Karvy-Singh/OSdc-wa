@@ -3,7 +3,7 @@ const {
   normalizeContactJid,
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
-const { isPollCommand, pollResultsText } = require("./helpers/poll-command");
+const { isPollCommand, canReplyToPoll, pollResultsText } = require("./helpers/poll-command");
 const { fingerprint } = require("./helpers/message-map");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -249,15 +249,12 @@ function createWhatsAppMessageHandler({
 
     // The command is answered here and never forwarded.
     if (pollTracker && isPollCommand(content)) {
-      // Do not post in a group where the bridge may not send.
-      if (!destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
       try {
-        const text = await pollResultsText({
-          discord,
-          pollTracker,
-          platform: "whatsapp",
-          messageId: body?.contextInfo?.stanzaId,
-        });
+        const poll = pollTracker.find("whatsapp", body?.contextInfo?.stanzaId);
+        const canReply = () => canReplyToPoll(routing, chatId, destinations, poll);
+        if (!canReply()) return;
+        const text = await pollResultsText({ discord, pollTracker, poll });
+        if (!canReply()) return;
         await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
       } catch (error) {
         console.error("Could not send poll results to WhatsApp:", error.message);
@@ -381,7 +378,9 @@ function createWhatsAppMessageHandler({
           });
         }
 
-        if (messageMap.isRevoked(chatId, whatsappMessageId) || routing.toDiscord(chatId, channelId)) {
+        // A direction change cannot undo a send Discord already accepted.
+        const stillMapped = whatsappToDiscord.get(chatId)?.includes(channelId);
+        if (stillMapped || messageMap.isRevoked(chatId, whatsappMessageId)) {
           messageMap.link(sentMessage.id, chatId, {
             ...whatsappMessage,
             bridge: {

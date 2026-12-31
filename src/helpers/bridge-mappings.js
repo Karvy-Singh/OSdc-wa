@@ -4,6 +4,12 @@ const { createDiscordWebhooks } = require("./webhooks");
 
 const CONFIG_VERSION = 2;
 
+function checkDirection(direction) {
+  if (!["both", "whatsapp-to-discord", "discord-to-whatsapp"].includes(direction)) {
+    throw mappingError("Invalid direction: use both, whatsapp-to-discord or discord-to-whatsapp", 400);
+  }
+}
+
 function configRecord(value, name) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`${name} must be a JSON object`);
@@ -30,23 +36,35 @@ function readConfig(configPath, environment) {
 function prepareConfig({ bridgeMap, webhookUrls, fallbackWebhookUrl }, createWebhook) {
   const forward = new Map();
   const reverse = new Map();
+  const directions = new Map();
   for (const [chatId, value] of Object.entries(configRecord(bridgeMap, "BRIDGE_MAP"))) {
-    const channelIds = Array.isArray(value) ? value : [value];
-    if (
-      !chatId.trim() ||
-      channelIds.length === 0 ||
-      channelIds.some((id) => typeof id !== "string" || !id.trim())
-    ) {
+    const targets = Array.isArray(value) ? value : [value];
+    if (!chatId.trim() || !targets.length) {
       throw new Error("Each WhatsApp chat requires one or more Discord channel IDs");
     }
-    const targets = [...new Set(channelIds)];
-    for (const channelId of targets) {
+    const channelIds = [];
+    for (const target of targets) {
+      const { channelId, direction } = typeof target === "string"
+        ? { channelId: target, direction: "both" }
+        : configRecord(target, "Bridge target");
+      if (typeof channelId !== "string" || !channelId.trim()) {
+        throw new Error("A Discord channel ID is required");
+      }
+      checkDirection(direction);
       if (reverse.has(channelId)) {
-        throw new Error(`Discord channel ${channelId} maps to more than one WhatsApp chat`);
+        if (reverse.get(channelId) !== chatId) {
+          throw new Error(`Discord channel ${channelId} maps to more than one WhatsApp chat`);
+        }
+        if (directions.get(channelId) !== direction) {
+          throw new Error(`Conflicting directions for channel ${channelId}`);
+        }
+        continue;
       }
       reverse.set(channelId, chatId);
+      directions.set(channelId, direction);
+      channelIds.push(channelId);
     }
-    forward.set(chatId, targets);
+    forward.set(chatId, channelIds);
   }
 
   const urls = Object.entries(configRecord(webhookUrls, "DISCORD_WEBHOOK_URLS"));
@@ -55,17 +73,18 @@ function prepareConfig({ bridgeMap, webhookUrls, fallbackWebhookUrl }, createWeb
   }
   const webhooks = createDiscordWebhooks({
     channelIds: reverse.keys(),
+    directions,
     webhookUrls: new Map(urls),
     fallbackUrl: fallbackWebhookUrl,
     createWebhook,
   });
-  return { forward, reverse, webhooks, webhookUrls };
+  return { forward, reverse, directions, webhooks, webhookUrls };
 }
 
-function persistConfig(configPath, { forward, webhookUrls }) {
+function persistConfig(configPath, config) {
   const temporaryPath = `${configPath}.${randomUUID()}.tmp`;
   try {
-    const persisted = { version: CONFIG_VERSION, bridgeMap: Object.fromEntries(forward), webhookUrls };
+    const persisted = { version: CONFIG_VERSION, ...config };
     fs.writeFileSync(temporaryPath, `${JSON.stringify(persisted, null, 2)}\n`, {
       mode: 0o600,
       flag: "wx",
@@ -133,12 +152,17 @@ function createBridgeMappings({
     return urls;
   }
 
-  function save(forward, webhookUrls) {
-    const config = prepareConfig({
-      bridgeMap: Object.fromEntries(forward),
-      webhookUrls: Object.fromEntries(webhookUrls),
-    }, createWebhook);
-    persistConfig(configPath, config);
+  function save(forward, webhookUrls, directions = activeConfig.directions) {
+    const bridgeMap = Object.create(null);
+    for (const [chatId, ids] of forward) {
+      bridgeMap[chatId] = ids.map((channelId) => {
+        const direction = directions.get(channelId);
+        return direction === "both" ? channelId : { channelId, direction };
+      });
+    }
+    const data = { bridgeMap, webhookUrls: Object.fromEntries(webhookUrls) };
+    const config = prepareConfig(data, createWebhook);
+    persistConfig(configPath, data);
     return config;
   }
 
@@ -149,8 +173,10 @@ function createBridgeMappings({
     discordToWhatsApp,
     webhooks,
     discordWebhookIds,
+    getDirection: (chatId, channelId) =>
+      discordToWhatsApp.get(channelId) === chatId ? activeConfig.directions.get(channelId) : undefined,
     reload: () => enqueue(load),
-    addMapping: ({ chatId, channelId }) => enqueue(async () => {
+    addMapping: ({ chatId, channelId, direction }) => enqueue(async () => {
       const owner = discordToWhatsApp.get(channelId);
       if (owner !== undefined && owner !== chatId) {
         throw mappingError(
@@ -158,7 +184,13 @@ function createBridgeMappings({
           409
         );
       }
-      if (owner === chatId && webhooks.has(channelId)) return { chatId, channelId };
+      const current = activeConfig.directions.get(channelId);
+      if (direction === undefined) direction = current || "both";
+      checkDirection(direction);
+      const needsWebhook = direction !== "discord-to-whatsapp";
+      if (current === direction && (!needsWebhook || webhooks.has(channelId))) {
+        return { chatId, channelId };
+      }
 
       const forward = new Map(whatsappToDiscord);
       const channelIds = forward.get(chatId) || [];
@@ -167,14 +199,14 @@ function createBridgeMappings({
       let createdWebhook;
       let config;
       try {
-        if (!urls.get(channelId)) {
+        if (needsWebhook && !urls.get(channelId)) {
           createdWebhook = await createChannelWebhook(channelId);
           if (!createdWebhook.url || (createdWebhook.channelId && createdWebhook.channelId !== channelId)) {
             throw new Error(`Could not create a Discord webhook for channel ${channelId}`);
           }
           urls.set(channelId, createdWebhook.url);
         }
-        config = save(forward, urls);
+        config = save(forward, urls, new Map(activeConfig.directions).set(channelId, direction));
       } catch (error) {
         if (createdWebhook?.delete) {
           try {

@@ -28,17 +28,18 @@ const discord = {
 test("answers the command on Discord without forwarding it", async () => {
   const sent = [];
   const replies = [];
+  let allowReplies = true;
   const handler = createDiscordMessageHandler({
     discordGuildId: "g1",
     discordWebhookIds: new Set(),
     discordToWhatsApp: new Map([["c1", "chat-a"]]),
-    routing: { toWhatsApp: () => true, refreshGroup: async () => {} },
+    routing: { toWhatsApp: () => true, toDiscord: () => allowReplies, refreshGroup: async () => {} },
     getWhatsApp: () => ({ sendMessage: async (...args) => sent.push(args) }),
     messageMap: { run: (id, work) => work() },
     pollTracker: trackPoll(),
   });
 
-  await handler({
+  const run = () => handler({
     id: "m1",
     guildId: "g1",
     channelId: "c1",
@@ -52,6 +53,10 @@ test("answers the command on Discord without forwarding it", async () => {
     reply: async (payload) => replies.push(payload),
   });
 
+  await run();
+  allowReplies = false;
+  await run();
+  assert.equal(replies.length, 1);
   assert.equal(sent.length, 0);
   assert.match(replies[0].content, /Pizza: 1/);
 });
@@ -59,6 +64,8 @@ test("answers the command on Discord without forwarding it", async () => {
 test("answers the command on WhatsApp without forwarding it", async () => {
   const sent = [];
   const forwarded = [];
+  const pollTracker = trackPoll();
+  let allowed = true;
   const handler = createWhatsAppMessageHandler({
     baileys: {
       normalizeMessageContent: (message) => message,
@@ -68,12 +75,12 @@ test("answers the command on WhatsApp without forwarding it", async () => {
     webhooks: new Map([["c1", { send: async (payload) => forwarded.push(payload) }]]),
     whatsapp: { sendMessage: async (...args) => sent.push(args) },
     whatsappToDiscord: new Map([["chat-a", ["c1"]]]),
-    routing: { toDiscord: () => true, toWhatsApp: () => true },
+    routing: { toDiscord: () => true, toWhatsApp: (_, id) => allowed && id === "c1" },
     messageMap: { wasForwarded: () => false, isRevoked: () => false },
-    pollTracker: trackPoll(),
+    pollTracker,
   });
 
-  await handler({
+  const run = () => handler({
     key: { id: "m2", remoteJid: "chat-a", fromMe: false },
     message: {
       extendedTextMessage: {
@@ -83,6 +90,15 @@ test("answers the command on WhatsApp without forwarding it", async () => {
     },
   });
 
+  await run();
+  // Change the route while the Discord votes are being fetched.
+  const pending = run();
+  allowed = false;
+  await pending;
+  allowed = true;
+  pollTracker.track({ discordId: "d2", whatsappId: "w1", channelId: "c2" });
+  await run();
+  assert.equal(sent.length, 1);
   assert.equal(forwarded.length, 0);
   assert.match(sent[0][1].text, /Pizza: 1/);
 });
@@ -99,9 +115,7 @@ test("shows the last results of an ended poll without reading Discord", async ()
   });
   poll.votes.discord.set("alice", new Set([0]));
 
-  const text = await pollResultsText({
-    pollTracker, platform: "discord", messageId: "d1",
-  });
+  const text = await pollResultsText({ pollTracker, poll });
 
   assert.match(text, /Pizza: 1\nTracking ended. Last updated: 2020-01-01 10:30 UTC/);
 });

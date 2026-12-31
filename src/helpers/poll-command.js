@@ -8,9 +8,14 @@ function formatTime(time) {
   return `${new Date(time).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
-// platform and messageId identify the poll the command replied to.
-async function pollResultsText({ discord, pollTracker, platform, messageId }) {
-  const poll = messageId && pollTracker.find(platform, messageId);
+// Combined vote totals must not expose results from a one-way sibling.
+function canReplyToPoll(routing, chatId, routes, poll) {
+  const twoWay = ({ channelId }) =>
+    routing.toDiscord(chatId, channelId) && routing.toWhatsApp(chatId, channelId);
+  return routes.some(twoWay) && (!poll || poll.mirrors.every(twoWay));
+}
+
+async function pollResultsText({ discord, pollTracker, poll }) {
   if (!poll) return "Reply to a tracked poll with !poll results.";
 
   const ended = pollTracker.isEnded(poll);
@@ -22,4 +27,4 @@ async function pollResultsText({ discord, pollTracker, platform, messageId }) {
   ].join("\n");
 }
 
-module.exports = { isPollCommand, pollResultsText };
+module.exports = { isPollCommand, canReplyToPoll, pollResultsText };
