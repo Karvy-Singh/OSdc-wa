@@ -49,11 +49,7 @@ function createRoutingPolicy({ discordToWhatsApp, getDirection = () => "both", f
   function allows(chatId, channelId, direction) {
     if (!chatId || discordToWhatsApp.get(channelId) !== chatId) return false;
     const configured = getDirection(chatId, channelId);
-    if (configured !== "both" && configured !== direction) return false;
-    if (direction === "whatsapp-to-discord" || isContactJid(chatId)) return true;
-
-    // Unknown group permissions must never grant the bridge admin privileges.
-    return canPost(groups.get(chatId));
+    return configured === "both" || configured === direction;
   }
 
   return {
@@ -64,7 +60,10 @@ function createRoutingPolicy({ discordToWhatsApp, getDirection = () => "both", f
       groups.clear();
       updateGroups(snapshot);
     },
-    toWhatsApp: (chatId, channelId) => allows(chatId, channelId, "discord-to-whatsapp"),
+    // Check the mapping before queuing work, then check group permissions before sending.
+    acceptsDiscord: (chatId, channelId) => allows(chatId, channelId, "discord-to-whatsapp"),
+    toWhatsApp: (chatId, channelId) => allows(chatId, channelId, "discord-to-whatsapp") &&
+      (isContactJid(chatId) || canPost(groups.get(chatId))),
     toDiscord: (chatId, channelId) => allows(chatId, channelId, "whatsapp-to-discord"),
   };
 }

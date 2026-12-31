@@ -156,6 +156,7 @@ function createMessageActionHandlers({
   async function handleDiscordPinsUpdate(channel) {
     const route = pinRoutes.get(channel.id);
     if (!route || !channel.messages?.fetchPinned) return;
+    const allowed = routing.acceptsDiscord(route.chatId, channel.id);
 
     try {
       if (route.loading) await route.loading;
@@ -176,7 +177,7 @@ function createMessageActionHandlers({
         if (consumeEcho(route.suppressedDiscord, suppressionKey)) {
           continue;
         }
-        await forwardDiscordPin(route, discordMessageId, isPinned);
+        if (allowed) await forwardDiscordPin(route, discordMessageId, isPinned);
       }
     } catch (error) {
       console.error("Discord -> WhatsApp pin sync failed:", error);
@@ -235,20 +236,24 @@ function createMessageActionHandlers({
     }
   }
 
-  async function handleDiscordMessageDelete(message) {
+  async function handleDiscordMessageDelete(message, allowed) {
     if (message.guildId !== discordGuildId) return;
 
     whatsappReactions.delete(message.id);
     const source = messageMap.getWhatsAppMessage(message.id);
     if (!source) return;
-    // A moderator removing one mirror must not revoke the shared original.
+    if (!allowed) return messageMap.removeMirror(message.id);
     const chatId = messageMap.getChatId(message.id);
-    if (!source.key.fromMe && whatsappToDiscord.get(chatId)?.length > 1) {
-      return messageMap.removeMirror(message.id);
-    }
     await routing.refreshGroup(chatId);
-    if (!source.key.fromMe && !routing.toWhatsApp(chatId, message.channelId)) {
-      return messageMap.removeMirror(message.id);
+    if (!source.key.fromMe) {
+      // Wait for pending deliveries and protect the original only if another copy exists.
+      let shared = false;
+      await forEachCopy(chatId, source.key.id, (_, id) => {
+        if (id !== message.id) shared = true;
+      });
+      if (shared || !routing.toWhatsApp(chatId, message.channelId)) {
+        return messageMap.removeMirror(message.id);
+      }
     }
 
     const whatsappMessages = messageMap.unlinkDiscordMessage(message.id);
@@ -279,6 +284,7 @@ function createMessageActionHandlers({
       const key = messageMap.getWhatsAppMessage(message.id)?.key;
       if (!key) return;
       const chatId = messageMap.getChatId(message.id);
+      if (!routing.acceptsDiscord(chatId, message.channelId)) return;
       const target = getWhatsAppKey(chatId, key.id);
 
       // All Discord copies share the linked account's single WhatsApp reaction.
@@ -426,17 +432,24 @@ function createMessageActionHandlers({
       forwardedDiscordReactions.delete(getWhatsAppKey(chatId, messageId));
       await forEachCopy(chatId, messageId, (channelId, id) =>
         messageMap.run(id, async () => {
-          // Unlink before Discord can echo this deletion back to WhatsApp.
-          messageMap.unlinkDiscordMessage(id);
-          whatsappReactions.delete(id);
+          const output = messageMap.getWhatsAppMessageById(chatId, messageId, channelId);
+          if (!output) return;
+          // Keep sibling links and mark a deleted part missing so an edit won't resend it.
+          messageMap.unlinkOutput(id, output, Boolean(output.bridge?.part));
+          if (!messageMap.getWhatsAppMessage(id)) whatsappReactions.delete(id);
           if (!routing.toDiscord(chatId, channelId)) return;
+          const unlinkSource = () => {
+            messageMap.unlinkDiscordMessage(id);
+            whatsappReactions.delete(id);
+          };
           try {
             const message = await fetchDiscordMessage(channelId, id);
-            if (message && routing.toDiscord(chatId, channelId)) await message.delete();
+            if (!message || !routing.toDiscord(chatId, channelId)) return;
+            unlinkSource(); // Discord can echo the deletion before the request resolves.
+            await message.delete();
           } catch (error) {
-            if (error.code !== RESTJSONErrorCodes.UnknownMessage) {
-              console.error("WhatsApp -> Discord delete failed:", channelId, error);
-            }
+            if (error.code === RESTJSONErrorCodes.UnknownMessage) unlinkSource();
+            else console.error("WhatsApp -> Discord delete failed:", channelId, error);
           }
         })
       );
@@ -496,8 +509,10 @@ function createMessageActionHandlers({
 
   return {
     handleDiscordPinsUpdate,
-    handleDiscordMessageDelete: (message) =>
-      messageMap.run(message.id, () => handleDiscordMessageDelete(message)),
+    handleDiscordMessageDelete(message) {
+      const allowed = routing.acceptsDiscord(discordToWhatsApp.get(message.channelId), message.channelId);
+      return messageMap.run(message.id, () => handleDiscordMessageDelete(message, allowed));
+    },
     handleDiscordReactionAdd: createDiscordReactionHandler(),
     handleDiscordReactionRemove: createDiscordReactionHandler(true),
     handleWhatsAppMessageUpdates,

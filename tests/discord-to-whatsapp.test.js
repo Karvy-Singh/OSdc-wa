@@ -8,6 +8,7 @@ const sharp = require("sharp");
 
 const { createDiscordMessageHandler } = require("../src/discord-to-whatsapp");
 const { createMessageMap } = require("../src/helpers/message-map");
+const { createRoutingPolicy } = require("../src/helpers/routing");
 const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
 function createHarness(overrides = {}) {
@@ -37,10 +38,15 @@ function createHarness(overrides = {}) {
     discordGuildId: "guild-a",
     discordWebhookIds: new Set(["bridge-webhook"]),
     discordToWhatsApp,
-    routing: { refreshGroup() {}, toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId },
     getWhatsApp: () => whatsapp,
     messageMap,
     ...overrides,
+    routing: {
+      acceptsDiscord: (chatId, channelId) => !!chatId && discordToWhatsApp.get(channelId) === chatId,
+      refreshGroup() {},
+      toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
+      ...overrides.routing,
+    },
   });
   return { calls, handler, links, quoted, whatsapp };
 }
@@ -217,6 +223,35 @@ test("forwards Discord edits to the mapped WhatsApp message", async () => {
     },
     options: undefined,
   }]);
+});
+
+test("Discord messages and edits follow a direction changed at runtime", async () => {
+  let direction = "both";
+  const discordToWhatsApp = new Map([["channel-a", "chat-a"]]);
+  const routing = createRoutingPolicy({ discordToWhatsApp, getDirection: () => direction });
+  routing.replaceGroups([{ id: "chat-a", announce: false, isCommunityAnnounce: false }]);
+  const { handler, calls } = createHarness({ discordToWhatsApp, routing });
+  const original = discordMessage();
+  await handler(original);
+  assert.equal(calls.length, 1);
+
+  direction = "whatsapp-to-discord";
+  const blockedEdit = { ...original, content: "blocked", cleanContent: "blocked", editedTimestamp: 2000 };
+  await handler(discordMessage({ id: "blocked" }));
+  await handler.handleUpdate(original, blockedEdit);
+  assert.equal(calls.length, 1);
+
+  const pending = handler(discordMessage({ id: "blocked-before-queue" }));
+  direction = "discord-to-whatsapp";
+  await pending;
+  await handler(original); // replay of the already linked message
+  const allowedEdit = { ...original, content: "changed", cleanContent: "changed", editedTimestamp: 3000 };
+  await handler.handleUpdate(blockedEdit, allowedEdit);
+  await handler(discordMessage({ id: "allowed" }));
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].payload.edit.id, "sent-1");
+  assert.match(calls[1].payload.text, /changed$/);
+  assert.equal(calls[2].payload.edit, undefined);
 });
 
 test("replaying a caption edit after restart does not resend the attachment", async (t) => {

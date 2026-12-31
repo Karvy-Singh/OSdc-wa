@@ -119,6 +119,61 @@ test("concurrent control changes preserve all unique pairs and migrate legacy co
   assert.deepEqual(fixture.readPersisted().bridgeMap, { other: ["three"] });
 });
 
+test("direction survives reload, restart and sibling changes without unlinking messages", async (t) => {
+  const pair = { chatId: "chat", channelId: "one" };
+  const fixture = mappingFixture(t, {
+    environment: {
+      BRIDGE_MAP: JSON.stringify({ chat: ["one", { channelId: "two", direction: "whatsapp-to-discord" }] }),
+      DISCORD_WEBHOOK_URLS: JSON.stringify({ one: "a/token", two: "b/token" }),
+    },
+  });
+  assert.equal(fixture.getDirection("chat", "one"), "both");
+  await fixture.addMapping({ ...pair, direction: "discord-to-whatsapp" });
+  await fixture.addMapping(pair);
+  await fixture.reload();
+  assert.deepEqual(fixture.unlinked, []);
+  assert.equal(fixture.getDirection("chat", "one"), "discord-to-whatsapp");
+  const persisted = fixture.readPersisted();
+  assert.deepEqual(persisted.webhookUrls, { one: "a/token", two: "b/token" });
+  const restarted = mappingFixture(t, { persisted });
+  assert.equal(restarted.getDirection("chat", "one"), "discord-to-whatsapp");
+  assert.equal(restarted.getDirection("chat", "two"), "whatsapp-to-discord");
+  await restarted.removeMapping("chat", "one");
+  await restarted.addMapping({ chatId: "other", channelId: "one" });
+  assert.equal(restarted.getDirection("other", "one"), "both");
+  assert.equal(restarted.getDirection("chat", "two"), "whatsapp-to-discord");
+});
+
+test("invalid direction reload and failed writes keep the last valid policy", async (t) => {
+  const pair = { chatId: "chat", channelId: "one" };
+  const environment = { BRIDGE_MAP: '{"chat":"one"}', DISCORD_WEBHOOK_URLS: '{"one":"a/token"}' };
+  const fixture = mappingFixture(t, { environment });
+  for (const value of [
+    { channelId: "one", direction: "typo" },
+    ["one", { channelId: "one", direction: "whatsapp-to-discord" }],
+  ]) {
+    environment.BRIDGE_MAP = JSON.stringify({ chat: value });
+    await assert.rejects(fixture.reload(), /direction/i);
+  }
+  fs.mkdirSync(fixture.configPath);
+  await assert.rejects(fixture.addMapping({ ...pair, direction: "whatsapp-to-discord" }));
+  assert.equal(fixture.getDirection("chat", "one"), "both");
+  assert.deepEqual(fixture.unlinked, []);
+});
+
+test("a saved v2 direction never re-enables the legacy environment webhook", (t) => {
+  const fixture = mappingFixture(t, {
+    environment: { DISCORD_WEBHOOK_URL: "legacy/secret" },
+    persisted: {
+      version: 2,
+      bridgeMap: { chat: [{ channelId: "one", direction: "discord-to-whatsapp" }] },
+      webhookUrls: {},
+    },
+  });
+  assert.equal(fixture.webhooks.size, 0);
+  assert.equal(fixture.getDirection("chat", "one"), "discord-to-whatsapp");
+});
+
 test("the global legacy webhook is ignored for multiple targets", () => {
   const webhooks = createDiscordWebhooks({
     channelIds: ["one", "two"],

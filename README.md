@@ -1,6 +1,6 @@
 # OSdc-wa
 
-A self-hosted, two-way bridge between WhatsApp groups or one-to-one contact chats and Discord channels.
+A self-hosted, configurable bridge between WhatsApp groups or one-to-one contact chats and Discord channels.
 
 WhatsApp is connected as a linked device through
 [Baileys](https://github.com/WhiskeySockets/Baileys). Discord uses a bot for
@@ -13,7 +13,7 @@ as the name and about of the repo suggests, but it **works on any discord server
 
 ## Features
 
-- Two-way message bridging: WhatsApp to Discord and Discord to WhatsApp
+- Two-way bridging by default, with optional one-way forwarding per channel
 - One or more Discord channels per WhatsApp group or direct chat
 - Sender names and profile pictures on Discord, with Discord display names on
   WhatsApp and 30-second grouping for consecutive messages from the same sender
@@ -156,13 +156,32 @@ only needs to be scanned once. This directory and `.env` are ignored by Git.
 Treat both as secrets and include the credentials directory when backing up or
 moving the service.
 
+## One-way mappings
+
+A channel ID on its own means `both`. For a one-way link, replace that ID
+with an object containing `channelId` and `direction`. This works for groups
+and contacts. Here the first channel receives WhatsApp posts, the second
+can only send to WhatsApp, and the third stays two-way.
+
+```dotenv
+BRIDGE_MAP={"120000000000000000@g.us":[{"channelId":"111111111111111111","direction":"whatsapp-to-discord"},{"channelId":"222222222222222222","direction":"discord-to-whatsapp"},"333333333333333333"]}
+```
+
+Messages, replies, edits, reactions, pins, unpins and deletes follow the
+direction of the action. For example, deleting a Discord copy on a
+`whatsapp-to-discord` link leaves the WhatsApp message intact. Changing
+direction keeps existing message links and does not replay missed events.
+Invalid directions or conflicting entries for the same channel reject the
+configuration. On reload, the previous settings stay active.
+
 ## Announcement groups
 
 The bridge treats WhatsApp Community announcement groups and groups where
 only admins can post as **WhatsApp → Discord only**, even when the linked
 account is an admin. This also applies to existing single-channel mappings.
 Discord messages, replies, edits, deletions, reactions and pins stay on Discord.
-WhatsApp posts and their updates still reach every linked channel.
+WhatsApp posts still reach channels that allow them. A `discord-to-whatsapp`
+link to an announcement group therefore passes no messages in either direction.
 
 The bridge checks WhatsApp's `announce` and `isCommunityAnnounce` flags before
 forwarding Discord activity. Concurrent checks for the same group share one
@@ -172,8 +191,8 @@ configuration is required.
 
 ## Multiple Discord channels
 
-For a regular WhatsApp group linked to channels A and B, the bridge handles
-each destination separately.
+For a regular WhatsApp group with two-way links to channels A and B, the
+bridge handles each destination separately.
 
 - A WhatsApp message goes to A and B. If delivery to B fails, A still receives
   its copy. If WhatsApp repeats the event while the links are cached, only
@@ -184,7 +203,9 @@ each destination separately.
   local match, the reply appears as a regular message. A reply to either
   mirror on Discord quotes the same WhatsApp original.
 - WhatsApp text edits, revocations, reactions and pins apply to all linked
-  copies. Removing a mirror in A leaves the WhatsApp original and B intact.
+  copies. Deleting a Discord copy leaves the WhatsApp original intact while
+  another linked copy exists. Deleting the last copy requests deletion on
+  WhatsApp only if the channel can send to that chat.
   Replayed events skip locally removed copies while their links are cached.
   Deleting a Discord author's original
   post still revokes its WhatsApp outputs.
@@ -197,14 +218,23 @@ each destination separately.
 Use the private Unix socket configured by `CONTROL_SOCKET_PATH` (default
 `control.sock` in the working directory). Inspect `/v1/state` for available
 groups, contacts, channels and one `mappings` entry per pair. To add a second channel,
-POST the same chat ID with a different channel ID. The bridge creates a webhook
-if needed, which requires **Manage Webhooks**. Repeating a pair is safe.
+POST the same chat ID with a different channel ID. The bridge only creates
+a missing webhook if the channel can receive WhatsApp messages. Creating
+one requires **Manage Webhooks**. Each entry in `/v1/state`
+shows its configured `direction`. POST the same pair with a new `direction`
+to update it in place. Omit it to keep the current setting, or pass `both`
+to restore two-way forwarding.
 
 ```bash
 socket=control.sock
 curl --unix-socket "$socket" http://localhost/v1/state
 curl --unix-socket "$socket" -H 'Content-Type: application/json' \
   -d '{"chatId":"120000000000000000@g.us","channelId":"222222222222222222"}' \
+  http://localhost/v1/mappings
+
+# Make the second channel receive-only
+curl --unix-socket "$socket" -H 'Content-Type: application/json' \
+  -d '{"chatId":"120000000000000000@g.us","channelId":"222222222222222222","direction":"whatsapp-to-discord"}' \
   http://localhost/v1/mappings
 
 # Remove only the second channel
@@ -285,9 +315,20 @@ from Discord therefore replaces the previous one.
   (such as `participantCount` and group participant resolution) apply only to
   `@g.us` groups and are not applied to one-to-one contact chats.
 
-Polls are bridged both ways and counted as one poll. Reply to a poll with
-`!poll results` to see the totals. Votes are collected for 48 hours
-from when the poll is posted. After that `!poll results` shows the last counts,
+Reply to a poll with `!poll results`. The command stays in the chat where
+you sent it. The total includes WhatsApp votes and votes from each copy
+that can send to WhatsApp. A Discord user counts once per option across copies.
+
+| Discord channel direction | Its votes count | Can see combined results on Discord |
+| --- | --- | --- |
+| Both | Yes | Yes |
+| WhatsApp → Discord | No | Yes |
+| Discord → WhatsApp | Yes | No |
+
+WhatsApp can get results if at least one copy can send to that chat.
+Changing direction affects existing copies too. It doesn't create new ones.
+Votes are collected for 48 hours from when the poll is posted.
+After that `!poll results` shows the last counts,
 marked as ended. Polls are kept in memory, so they are lost on restart. WhatsApp polls with more than 10 options, or an
 option over 55 characters, arrive on Discord as text. Someone who votes on both
 platforms is counted twice.
