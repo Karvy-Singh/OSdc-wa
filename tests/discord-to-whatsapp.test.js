@@ -38,10 +38,15 @@ function createHarness(overrides = {}) {
     discordGuildId: "guild-a",
     discordWebhookIds: new Set(["bridge-webhook"]),
     discordToWhatsApp,
-    routing: { refreshGroup() {}, toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId },
     getWhatsApp: () => whatsapp,
     messageMap,
     ...overrides,
+    routing: {
+      acceptsDiscord: (chatId, channelId) => !!chatId && discordToWhatsApp.get(channelId) === chatId,
+      refreshGroup() {},
+      toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
+      ...overrides.routing,
+    },
   });
   return { calls, handler, links, quoted, whatsapp };
 }
@@ -236,7 +241,10 @@ test("Discord messages and edits follow a direction changed at runtime", async (
   await handler.handleUpdate(original, blockedEdit);
   assert.equal(calls.length, 1);
 
+  const pending = handler(discordMessage({ id: "blocked-before-queue" }));
   direction = "discord-to-whatsapp";
+  await pending;
+  await handler(original); // replay of the already linked message
   const allowedEdit = { ...original, content: "changed", cleanContent: "changed", editedTimestamp: 3000 };
   await handler.handleUpdate(blockedEdit, allowedEdit);
   await handler(discordMessage({ id: "allowed" }));

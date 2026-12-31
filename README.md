@@ -313,11 +313,20 @@ from Discord therefore replaces the previous one.
   (such as `participantCount` and group participant resolution) apply only to
   `@g.us` groups and are not applied to one-to-one contact chats.
 
-Use `!poll results` on a two-way mapping. The bridge counts WhatsApp votes
-and votes from Discord channels that are still two-way. Changing one channel
-to one-way excludes its votes without blocking results in the others.
-Votes are collected for 48 hours
-from when the poll is posted. After that `!poll results` shows the last counts,
+Reply to a poll with `!poll results`. The command stays in the chat where
+you sent it. The total includes WhatsApp votes and votes from each copy
+that can send to WhatsApp. A Discord user counts once per option across copies.
+
+| Discord channel direction | Its votes count | Can see combined results on Discord |
+| --- | --- | --- |
+| Both | Yes | Yes |
+| WhatsApp → Discord | No | Yes |
+| Discord → WhatsApp | Yes | No |
+
+WhatsApp can get results if at least one copy can send to that chat.
+Changing direction affects existing copies too. It doesn't create new ones.
+Votes are collected for 48 hours from when the poll is posted.
+After that `!poll results` shows the last counts,
 marked as ended. Polls are kept in memory, so they are lost on restart. WhatsApp polls with more than 10 options, or an
 option over 55 characters, arrive on Discord as text. Someone who votes on both
 platforms is counted twice.

@@ -8,21 +8,25 @@ function formatTime(time) {
   return `${new Date(time).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
-async function replyToPoll({ routing, chatId, routes, discord, pollTracker, poll }, reply) {
-  const twoWay = ({ channelId }) =>
-    routing.toDiscord(chatId, channelId) && routing.toWhatsApp(chatId, channelId);
-  const channels = new Set(routes.map(({ channelId }) => channelId));
-  const isCommandChannel = ({ channelId }) => channels.has(channelId);
-  const mirrors = (poll?.mirrors ?? routes).filter(twoWay);
-  if (!mirrors.some(isCommandChannel)) return;
+async function replyToPoll({ routing, chatId, channelId, channels = [], discord, pollTracker, poll }, reply) {
+  if (poll?.chatId && poll.chatId !== chatId) return;
+  if (channelId && poll && !poll.mirrors.some((m) => m.channelId === channelId)) return;
+
+  // The command stays local. Votes flow to WhatsApp, results to the requester.
+  const canVote = (mirror) => routing.toWhatsApp(chatId, mirror.channelId);
+  const canReply = (copies) => channelId
+    ? routing.toDiscord(chatId, channelId)
+    : copies.length > 0;
+  const mirrors = (poll?.mirrors ?? channels.map((channelId) => ({ channelId }))).filter(canVote);
+  if (!canReply(mirrors)) return;
   if (!poll) return reply("Reply to a tracked poll with !poll results.");
 
   const ended = pollTracker.isEnded(poll);
   if (!ended) await refreshDiscordVotes(discord, poll, mirrors);
 
   // A direction may have changed while Discord was fetching the votes.
-  const current = mirrors.filter(twoWay);
-  if (!current.some(isCommandChannel)) return;
+  const current = mirrors.filter(canVote);
+  if (!canReply(current)) return;
   const results = pollTracker.results(poll, current);
   return reply([
     `📊 Results: ${poll.question}`,

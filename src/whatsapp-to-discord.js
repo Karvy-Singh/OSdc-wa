@@ -207,10 +207,7 @@ function createWhatsAppMessageHandler({
       getContactAliases
     );
     if (!chatId || messageMap.isRevoked(chatId, whatsappMessageId)) return;
-    const mappedDestinations = (whatsappToDiscord.get(chatId) || [])
-      .map((channelId) => ({ channelId, webhook: webhooks.get(channelId) }))
-      .filter(({ webhook }) => webhook);
-    if (!mappedDestinations.length) return;
+    const channels = whatsappToDiscord.get(chatId) || [];
 
     const isGroupChat =
       isGroupJid(rawChatId) ||
@@ -238,11 +235,6 @@ function createWhatsAppMessageHandler({
       return;
     }
 
-    const destinations = mappedDestinations.filter(({ channelId }) =>
-      routing.toDiscord(chatId, channelId)
-    );
-    if (!destinations.length) return;
-
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
     if (!source) return;
     const { body, content } = source;
@@ -250,12 +242,22 @@ function createWhatsAppMessageHandler({
     // The command is answered here and never forwarded.
     if (pollTracker && isPollCommand(content)) {
       try {
+        await routing.refreshGroup(chatId);
         const poll = pollTracker.find("whatsapp", body?.contextInfo?.stanzaId);
-        await replyToPoll({ routing, chatId, routes: destinations, discord, pollTracker, poll },
+        await replyToPoll({ routing, chatId, channels, discord, pollTracker, poll },
           (text) => whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage }));
       } catch (error) {
         console.error("Could not send poll results to WhatsApp:", error.message);
       }
+      return;
+    }
+
+    const destinations = channels
+      .filter((id) => routing.toDiscord(chatId, id))
+      .map((channelId) => ({ channelId, webhook: webhooks.get(channelId) }))
+      .filter(({ webhook }) => webhook);
+    if (!destinations.length) {
+      invalidateDiscordSenderContext(chatId);
       return;
     }
 
@@ -357,6 +359,7 @@ function createWhatsAppMessageHandler({
 
         if (poll) {
           pollTracker?.track({
+            chatId,
             discordId: sentMessage.id,
             whatsappId: whatsappMessageId,
             channelId,

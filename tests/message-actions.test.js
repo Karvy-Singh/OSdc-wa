@@ -151,7 +151,7 @@ test("deleting the Discord copy revokes a message that came from WhatsApp", asyn
 });
 
 test("deleting one WhatsApp part of a Discord message deletes the source", async () => {
-  const { handlers, messageMap, deleted } = createHarness();
+  const { handlers, messageMap, deleted, sent } = createHarness();
   const photo = waMessage("wa-2");
   messageMap.link("discord-1", "chat-a", { ...waMessage(), bridge: { part: "text" } }, "channel-a");
   messageMap.link("discord-1", "chat-a", { ...photo, bridge: { part: "file:a" } }, "channel-a");
@@ -162,7 +162,34 @@ test("deleting one WhatsApp part of a Discord message deletes the source", async
 
   assert.deepEqual(deleted, ["discord-1"]);
   assert.deepEqual(messageMap.getWhatsAppMessages("discord-1"), []);
+  await handlers.handleDiscordMessageDelete({ id: "discord-1", channelId: "channel-a", guildId: "guild-a" });
+  assert.deepEqual(sent, []);
 });
+
+for (const when of ["before", "during"]) {
+  test(`a reverse delete blocked ${when} the Discord fetch keeps other WhatsApp parts linked`, async () => {
+    let direction = when === "before" ? "discord-to-whatsapp" : "both";
+    const { channel, handlers, messageMap, deleted, sent } = createHarness(undefined, () => direction);
+    const text = { ...waMessage(), bridge: { part: "text" } };
+    const photo = { ...waMessage("wa-2"), bridge: { part: "file:a" } };
+    messageMap.link("discord-1", "chat-a", text, "channel-a");
+    messageMap.link("discord-1", "chat-a", photo, "channel-a");
+    const fetch = channel.messages.fetch;
+    channel.messages.fetch = async (id) => {
+      direction = "discord-to-whatsapp";
+      return fetch(id);
+    };
+
+    await handlers.handleWhatsAppMessageUpdates([{ key: photo.key, update: { messageStubType: 1 } }]);
+    assert.deepEqual(deleted, []);
+    assert.deepEqual(messageMap.getWhatsAppMessages("discord-1"), [text]);
+    assert.equal(messageMap.getDiscordMessageId("chat-a", "wa-2", "channel-a"), undefined);
+    assert.equal(messageMap.getWhatsAppMessages("discord-1", true)[1].missing, true);
+
+    await handlers.handleDiscordMessageDelete({ id: "discord-1", channelId: "channel-a", guildId: "guild-a" });
+    assert.deepEqual(sent, [{ chatId: "chat-a", payload: { delete: text.key } }]);
+  });
+}
 
 test("a restarted bridge revokes a contact message before it knows the LID alias", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));

@@ -108,6 +108,14 @@ test("only manual own messages invalidate context among ignored messages", async
   assert.deepEqual(invalidatedChats, ["chat-a"]);
 });
 
+test("manual WhatsApp activity resets sender grouping even without a Discord webhook", async () => {
+  const { handler, webhooks, invalidatedChats } = createHarness();
+  webhooks.clear();
+  await handler(whatsappMessage({ conversation: "hello" }));
+  await handler(whatsappMessage({ conversation: "own" }, { key: { fromMe: true } }));
+  assert.deepEqual(invalidatedChats, ["chat-a", "chat-a"]);
+});
+
 test("mirrors a WhatsApp contact alias once to each configured Discord channel", async () => {
   const phoneJid = "12345@s.whatsapp.net";
   const lid = "67890@lid";

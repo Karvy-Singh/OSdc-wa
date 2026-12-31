@@ -218,7 +218,14 @@ function createDiscordMessageHandler({
   }
 
   function handleDiscordMessage(message) {
-    return messageMap.run(message.id, () => forwardDiscordMessage(message));
+    const chatId = discordToWhatsApp.get(message.channelId);
+    const command = pollTracker && isPollCommand(message.content) && !message.messageSnapshots?.size;
+    const allowed = command ? routing.toDiscord : routing.acceptsDiscord;
+    if (!chatId || !allowed(chatId, message.channelId)) return;
+    return messageMap.run(message.id, () => {
+      if (messageMap.getChatId(message.id) || discordToWhatsApp.get(message.channelId) !== chatId) return;
+      return forwardDiscordMessage(message, command);
+    });
   }
 
   function snapshot(message) {
@@ -238,7 +245,7 @@ function createDiscordMessageHandler({
       message.author?.username?.toLowerCase().includes("steamdb");
   }
 
-  async function forwardDiscordMessage(message) {
+  async function forwardDiscordMessage(message, command) {
     if (shouldIgnore(message)) return;
     const forwardedMessage = message.messageSnapshots?.values().next().value;
     const sourceMessage = forwardedMessage || message;
@@ -248,19 +255,20 @@ function createDiscordMessageHandler({
     const chatId = discordToWhatsApp.get(message.channelId);
     if (!chatId || !getWhatsApp()) return;
     await routing.refreshGroup(chatId);
-    if (!routing.toWhatsApp(chatId, message.channelId)) return;
 
     // The command is answered here and never forwarded.
-    if (pollTracker && !forwardedMessage && isPollCommand(message.content)) {
+    if (command) {
       try {
         const poll = pollTracker.find("discord", message.reference?.messageId);
-        await replyToPoll({ routing, chatId, routes: [message], discord: message.client, pollTracker, poll },
-          (content) => message.reply({ content, allowedMentions: { parse: [] } }));
+        await replyToPoll({
+          routing, chatId, channelId: message.channelId, discord: message.client, pollTracker, poll,
+        }, (content) => message.reply({ content, allowedMentions: { parse: [] } }));
       } catch (error) {
         console.error("Could not send poll results to Discord:", error.message);
       }
       return;
     }
+    if (!routing.toWhatsApp(chatId, message.channelId)) return;
 
     try {
       const senderGeneration = senderGenerationByChat.get(chatId) || 0;
@@ -313,6 +321,7 @@ function createDiscordMessageHandler({
         const sent = await sendMessage(chatId, message, poll, sendOptions, { part: "poll", revision });
         if (sent) {
           pollTracker?.track({
+            chatId,
             discordId: message.id,
             whatsappId: sent.key.id,
             channelId: message.channelId,
@@ -350,7 +359,7 @@ function createDiscordMessageHandler({
   async function handleDiscordMessageUpdate(oldMessage, message) {
     const { id, channelId } = message;
     const chatId = discordToWhatsApp.get(channelId);
-    if (!chatId || (!message.partial && shouldIgnore(message))) return;
+    if (!routing.acceptsDiscord(chatId, channelId) || (!message.partial && shouldIgnore(message))) return;
     try {
       // discord.js mutates the cached message again while an earlier edit is queued.
       const next = message.partial || oldMessage?.partial ? null : snapshot(message);
