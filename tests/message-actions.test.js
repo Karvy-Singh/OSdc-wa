@@ -13,7 +13,7 @@ function waMessage(id = "wa-1") {
   return { key: { remoteJid: "chat-a", id } };
 }
 
-function createHarness(messageMap = createMessageMap(), accountLinks, getDirection) {
+function createHarness(messageMap = createMessageMap(), getDirection, accountLinks) {
   const downloads = [];
   const sent = [];
   const deleted = [];
@@ -363,7 +363,7 @@ test("a restarted bridge edits the original photo without downloading it again",
 
 test("an edited WhatsApp message shows a linked member as a silent Discord mention", async () => {
   const jid = "105252938350827@lid";
-  const { forward, handlers, webhookEdits } = createHarness(undefined, {
+  const { forward, handlers, webhookEdits } = createHarness(undefined, undefined, {
     findDiscordId: (mentioned) => mentioned === jid ? "123456789012345678" : undefined,
   });
   await forward({ ...waMessage(), message: { conversation: "before" } });

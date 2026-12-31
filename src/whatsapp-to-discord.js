@@ -4,7 +4,7 @@ const {
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
 const { isLinkCommand } = require("./helpers/link-command");
-const { isPollCommand, replyToPoll, pollResultsText } = require("./helpers/poll-command");
+const { isPollCommand, replyToPoll } = require("./helpers/poll-command");
 const { fingerprint } = require("./helpers/message-map");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -244,31 +244,9 @@ function createWhatsAppMessageHandler({
       return;
     }
 
-    const destinations = mappedDestinations.filter(({ channelId }) =>
-      routing.toDiscord(chatId, channelId)
-    );
-    if (!destinations.length) return;
-
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames, accountLinks);
     if (!source) return;
     const { body, content } = source;
-
-    if (linkCommands && isGroupChat && isLinkCommand(content)) {
-      // The link may be saved under the account's other ID, so use every known one.
-      const { participant, participantAlt } = whatsappMessage.key;
-      const senderJids = [participant, participantAlt].flatMap((jid) =>
-        jid ? [jid, ...(getContactAliases?.(jid) || [])] : []
-      );
-      const text = linkCommands.handleWhatsAppMessage(content, senderJids, whatsappMessageId);
-      // Do not post in a group where the bridge may not send.
-      if (!text || !destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
-      try {
-        await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
-      } catch (error) {
-        console.error("Could not answer a link command on WhatsApp:", error.message);
-      }
-      return;
-    }
 
     // The command is answered here and never forwarded.
     if (pollTracker && isPollCommand(content)) {
@@ -289,6 +267,23 @@ function createWhatsAppMessageHandler({
       .filter(({ webhook }) => webhook);
     if (!destinations.length) {
       invalidateDiscordSenderContext(chatId);
+      return;
+    }
+
+    if (linkCommands && isGroupChat && isLinkCommand(content)) {
+      // The link may be saved under the account's other ID, so use every known one.
+      const { participant, participantAlt } = whatsappMessage.key;
+      const senderJids = [participant, participantAlt].flatMap((jid) =>
+        jid ? [jid, ...(getContactAliases?.(jid) || [])] : []
+      );
+      const text = linkCommands.handleWhatsAppMessage(content, senderJids, whatsappMessageId);
+      // Do not post in a group where the bridge may not send.
+      if (!text || !destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
+      try {
+        await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
+      } catch (error) {
+        console.error("Could not answer a link command on WhatsApp:", error.message);
+      }
       return;
     }
 
