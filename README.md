@@ -243,6 +243,9 @@ ACCOUNT_LINKS_PATH=auth_info_baileys/account-links.json
 `/unlink` on Discord or `!unlink` in a bridged group removes the link. Linking
 again replaces the old one, and each account can only have one link.
 
+It also works the other way: when someone mentions a linked member on WhatsApp,
+Discord shows them as a Discord mention, but does not notify them.
+
 People stay as plain text if they are not linked, or not in that WhatsApp group.
 So do mentions in code blocks, escaped mentions, and forwarded messages. IDs in a
 Discord message are only used to look up saved links, so they can never reach

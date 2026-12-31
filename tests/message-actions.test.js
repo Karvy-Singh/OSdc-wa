@@ -12,7 +12,7 @@ function waMessage(id = "wa-1") {
   return { key: { remoteJid: "chat-a", id } };
 }
 
-function createHarness(messageMap = createMessageMap()) {
+function createHarness(messageMap = createMessageMap(), accountLinks) {
   const downloads = [];
   const sent = [];
   const deleted = [];
@@ -74,6 +74,7 @@ function createHarness(messageMap = createMessageMap()) {
     toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
   };
   const options = {
+    accountLinks,
     baileys: {
       async downloadMediaMessage({ message }) {
         downloads.push(message);
@@ -314,6 +315,20 @@ test("a restarted bridge edits the original photo without downloading it again",
   }]);
   const original = map.getWhatsAppMessage("discord-1").message;
   assert.ok(original.messageContextInfo.messageSecret instanceof Uint8Array);
+});
+
+test("an edited WhatsApp message shows a linked member as a silent Discord mention", async () => {
+  const jid = "105252938350827@lid";
+  const { forward, handlers, webhookEdits } = createHarness(undefined, {
+    findDiscordId: (mentioned) => mentioned === jid ? "123456789012345678" : undefined,
+  });
+  await forward({ ...waMessage(), message: { conversation: "before" } });
+  await handlers.handleWhatsAppMessageUpdates([edit({
+    extendedTextMessage: { text: "hi @105252938350827", contextInfo: { mentionedJid: [jid] } },
+  }, 2)]);
+  assert.deepEqual(webhookEdits.map(({ payload }) => payload), [
+    { content: "hi <@123456789012345678>", allowedMentions: { parse: [] } },
+  ]);
 });
 
 test("retry a failed edit but don't recreate a deleted Discord message", async (t) => {

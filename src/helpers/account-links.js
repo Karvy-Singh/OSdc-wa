@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
-const { isContactJid } = require("./bridge-control");
+const { isContactJid, normalizeContactJid } = require("./bridge-control");
 
 const DISCORD_ID_PATTERN = /^\d{17,20}$/;
 
@@ -67,6 +67,10 @@ function openAccountLinks(file) {
 
   return {
     get: (discordId) => links.get(discordId),
+    findDiscordId(jid) {
+      const contact = normalizeContactJid(jid);
+      return [...links].find(([, jids]) => jids.includes(contact))?.[0];
+    },
     // Both sides can only have one link, so older ones are replaced.
     link(discordId, jids) {
       const next = without((id, linked) => linked.some((jid) => jids.includes(jid)));

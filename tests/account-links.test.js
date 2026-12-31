@@ -57,6 +57,8 @@ test("links survive a restart and each account has one link", (t) => {
   const links = openAccountLinks(file);
   links.link(ALICE.id, [LID, PHONE]);
   assert.deepEqual(openAccountLinks(file).get(ALICE.id), [LID, PHONE]);
+  for (const jid of [LID, PHONE, "999888777:3@lid"]) assert.equal(links.findDiscordId(jid), ALICE.id);
+  for (const jid of ["1@lid", undefined]) assert.equal(links.findDiscordId(jid), undefined);
 
   // The same WhatsApp account moves to Bob, even if only one of its JIDs is known.
   links.link(BOB.id, [PHONE]);

@@ -35,7 +35,11 @@ const {
 const qrcode = require("qrcode-terminal");
 const { createDiscordMessageHandler } = require("./discord-to-whatsapp");
 const { createControlServer, listenOnSocket } = require("./control-server");
-const { createBridgeController, resolveMappedChatId } = require("./helpers/bridge-control");
+const {
+  createBridgeController,
+  rememberOwnName,
+  resolveMappedChatId,
+} = require("./helpers/bridge-control");
 const { createBridgeMappings } = require("./helpers/bridge-mappings");
 const { openAccountLinks } = require("./helpers/account-links");
 const { createLinkCommands } = require("./helpers/link-command");
@@ -255,6 +259,7 @@ async function connectWhatsApp() {
   });
   whatsapp = socket;
   messageActionHandlers = createMessageActionHandlers({
+    accountLinks,
     routing,
     getContactAliases: bridgeController.getContactAliases,
     baileys,
@@ -269,6 +274,7 @@ async function connectWhatsApp() {
   });
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
     pollTracker,
+    accountLinks,
     linkCommands,
     routing,
     getContactAliases: bridgeController.getContactAliases,
@@ -288,6 +294,7 @@ async function connectWhatsApp() {
   socket.ev.on("groups.update", updateGroups);
   socket.ev.on("groups.upsert", updateGroups);
   socket.ev.on("creds.update", saveCreds);
+  socket.ev.on("creds.update", ({ me }) => rememberOwnName(whatsappPushNames, me));
   socket.ev.on("messages.update", (updates) =>
     messageActionHandlers.handleWhatsAppMessageUpdates(updates)
   );
@@ -314,6 +321,7 @@ async function connectWhatsApp() {
       if (connection === "open") {
         whatsappConnected = true;
         console.log("WhatsApp connected");
+        rememberOwnName(whatsappPushNames, socket.user);
         const groups = await bridgeController.getGroups();
         for (const group of groups) console.log(group.name, group.id);
       }

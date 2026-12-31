@@ -73,7 +73,7 @@ function toDiscordPoll(poll) {
   };
 }
 
-function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map()) {
+function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map(), accountLinks) {
   let message = baileys.normalizeMessageContent(whatsappMessage.message);
   const isLottieSticker = Boolean(message?.lottieStickerMessage?.message);
   if (isLottieSticker) {
@@ -101,10 +101,13 @@ function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map()) {
     content = formatPoll(type, body);
   }
   for (const mentionedJid of body?.contextInfo?.mentionedJid || []) {
+    // Discord shows a linked member by their name there. Nobody is pinged,
+    // because every message is sent without allowed mentions.
+    const discordId = accountLinks?.findDiscordId(mentionedJid);
     const pushName = pushNames.get(mentionedJid);
-    if (pushName) {
+    if (discordId || pushName) {
       const mention = `@${mentionedJid.split("@")[0].split(":")[0]}`;
-      content = content.split(mention).join(`@${pushName}`);
+      content = content.split(mention).join(discordId ? `<@${discordId}>` : `@${pushName}`);
     }
   }
   if (!content && !hasMedia) return;
@@ -199,6 +202,7 @@ function createWhatsAppMessageHandler({
   invalidateDiscordSenderContext = () => { },
   getContactAliases,
   pollTracker,
+  accountLinks,
   linkCommands,
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
@@ -245,7 +249,7 @@ function createWhatsAppMessageHandler({
     );
     if (!destinations.length) return;
 
-    const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
+    const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames, accountLinks);
     if (!source) return;
     const { body, content } = source;
 
