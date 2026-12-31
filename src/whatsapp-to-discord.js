@@ -3,6 +3,7 @@ const {
   normalizeContactJid,
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
+const { isLinkCommand } = require("./helpers/link-command");
 const { isPollCommand, pollResultsText } = require("./helpers/poll-command");
 const { fingerprint } = require("./helpers/message-map");
 const { renderLottieGif } = require("./helpers/lottie");
@@ -198,6 +199,7 @@ function createWhatsAppMessageHandler({
   invalidateDiscordSenderContext = () => { },
   getContactAliases,
   pollTracker,
+  linkCommands,
 }) {
   return async function handleWhatsAppMessage(whatsappMessage) {
     const { remoteJid: rawChatId, id: whatsappMessageId } = whatsappMessage.key;
@@ -246,6 +248,21 @@ function createWhatsAppMessageHandler({
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames);
     if (!source) return;
     const { body, content } = source;
+
+    if (linkCommands && isGroupChat && isLinkCommand(content)) {
+      const text = linkCommands.handleWhatsAppMessage(content, [
+        whatsappMessage.key.participant,
+        whatsappMessage.key.participantAlt,
+      ], whatsappMessageId);
+      // Do not post in a group where the bridge may not send.
+      if (!text || !destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
+      try {
+        await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
+      } catch (error) {
+        console.error("Could not answer a link command on WhatsApp:", error.message);
+      }
+      return;
+    }
 
     // The command is answered here and never forwarded.
     if (pollTracker && isPollCommand(content)) {
