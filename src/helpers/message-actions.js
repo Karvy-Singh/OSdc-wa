@@ -27,6 +27,7 @@ function consumeEcho(echoes, key) {
 }
 
 function createMessageActionHandlers({
+  accountLinks,
   baileys,
   discord,
   discordGuildId,
@@ -377,7 +378,7 @@ function createMessageActionHandlers({
         await messageMap.run(getWhatsAppKey(chatId, messageId), async () => {
           if (messageMap.isRevoked(chatId, messageId)) return;
 
-          const source = readWhatsAppMessage(baileys, { key: { ...key, id: messageId }, message: edited }, pushNames);
+          const source = readWhatsAppMessage(baileys, { key: { ...key, id: messageId }, message: edited }, pushNames, accountLinks);
           if (!source) return;
           const digest = fingerprint(source.content);
           const timestamp = Number(protocol?.timestampMs) || Number(update.messageTimestamp) * 1000;

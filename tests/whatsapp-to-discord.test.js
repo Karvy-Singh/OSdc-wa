@@ -2,11 +2,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const sharp = require("sharp");
 
+const { rememberOwnName } = require("../src/helpers/bridge-control");
 const { createMessageMap } = require("../src/helpers/message-map");
 const { createRoutingPolicy } = require("../src/helpers/routing");
 const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
-function createHarness({ disabledChannels = new Set(), getContactAliases, routing } = {}) {
+function createHarness({ disabledChannels = new Set(), getContactAliases, pushNames, accountLinks, routing } = {}) {
   const webhookCalls = [];
   const channelCalls = [];
   const links = [];
@@ -70,6 +71,8 @@ function createHarness({ disabledChannels = new Set(), getContactAliases, routin
       },
     },
     messageMap,
+    pushNames,
+    accountLinks,
     invalidateDiscordSenderContext: (chatId) => invalidatedChats.push(chatId),
   });
   return {
@@ -240,6 +243,62 @@ test("shows WhatsApp mentions using observed push names", async () => {
 
   assert.equal(webhookCalls[1].content, "hello @Karvy");
   assert.deepEqual(webhookCalls[1].allowedMentions, { parse: [] });
+});
+
+test("shows the bridge account by name without having seen a message from it", async () => {
+  const pushNames = new Map();
+  // WhatsApp adds the device number here, but not to the mention.
+  rememberOwnName(pushNames, { id: "15551234567:7@s.whatsapp.net", lid: "105252938350827:7@lid", name: "Bridge" });
+  rememberOwnName(pushNames, undefined);
+  rememberOwnName(pushNames, { id: "15551234567:7@s.whatsapp.net", lid: "105252938350827:7@lid" });
+
+  const { handler, webhookCalls } = createHarness({ pushNames });
+  for (const [index, number] of ["105252938350827@lid", "15551234567@s.whatsapp.net"].entries()) {
+    await handler(whatsappMessage({
+      extendedTextMessage: {
+        text: `hello @${number.split("@")[0]}`,
+        contextInfo: { mentionedJid: [number] },
+      },
+    }, { key: { id: `wa-${index}` } }));
+  }
+  assert.deepEqual(webhookCalls.map(({ content }) => content), ["hello @Bridge", "hello @Bridge"]);
+});
+
+test("shows a linked member as a silent Discord mention, whatever their WhatsApp name", async () => {
+  const linked = "105252938350827@lid";
+  const other = "205252938350828@lid";
+  const { handler, webhookCalls } = createHarness({
+    pushNames: new Map([[linked, "Nishi"], [other, "Karvy"]]),
+    accountLinks: { findDiscordId: (jid) => jid === linked ? "123456789012345678" : undefined },
+  });
+  await handler(whatsappMessage({
+    extendedTextMessage: {
+      text: "*hi* @105252938350827 and @205252938350828",
+      contextInfo: { mentionedJid: [linked, other] },
+    },
+  }));
+  assert.equal(webhookCalls[0].content, "**hi** <@123456789012345678> and @Karvy");
+  assert.deepEqual(webhookCalls[0].allowedMentions, { parse: [] });
+});
+
+test("a mention only replaces its own whole number", async () => {
+  const { handler, webhookCalls } = createHarness({
+    // One name looks like another person's mention.
+    pushNames: new Map([["12345@lid", "Short"], ["777@lid", "@12345"]]),
+    accountLinks: { findDiscordId: (jid) => jid === "123456@lid" ? "123456789012345678" : undefined },
+  });
+  const cases = [
+    ["@12345 @123456", ["12345@lid", "123456@lid"], "@Short <@123456789012345678>"],
+    ["@123456 @12345", ["123456@lid", "12345@lid"], "<@123456789012345678> @Short"],
+    ["@123456 is not mentioned", ["12345@lid"], "@123456 is not mentioned"],
+    ["@777, @12345@12345!", ["777@lid", "12345@lid"], "@@12345, @Short@Short!"],
+  ];
+  for (const [index, [text, mentionedJid]] of cases.entries()) {
+    await handler(whatsappMessage({
+      extendedTextMessage: { text, contextInfo: { mentionedJid } },
+    }, { key: { id: `wa-${index}` } }));
+  }
+  assert.deepEqual(webhookCalls.map(({ content }) => content), cases.map(([, , expected]) => expected));
 });
 
 test("sends mapped replies through the channel with an embed and reply reference", async () => {

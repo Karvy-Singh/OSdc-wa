@@ -35,8 +35,14 @@ const {
 const qrcode = require("qrcode-terminal");
 const { createDiscordMessageHandler } = require("./discord-to-whatsapp");
 const { createControlServer, listenOnSocket } = require("./control-server");
-const { createBridgeController, resolveMappedChatId } = require("./helpers/bridge-control");
+const {
+  createBridgeController,
+  rememberOwnName,
+  resolveMappedChatId,
+} = require("./helpers/bridge-control");
 const { createBridgeMappings } = require("./helpers/bridge-mappings");
+const { openAccountLinks } = require("./helpers/account-links");
+const { createLinkCommands } = require("./helpers/link-command");
 const { createMessageActionHandlers } = require("./helpers/message-actions");
 const { createMessageMap } = require("./helpers/message-map");
 const { createRoutingPolicy } = require("./helpers/routing");
@@ -88,6 +94,18 @@ const routing = createRoutingPolicy({
   getDirection: bridgeMappings.getDirection,
   fetchGroup: (chatId) => whatsappConnected ? whatsapp.groupMetadata(chatId) : undefined,
 });
+
+// Off unless a path is set. A broken file is left alone so that no links are lost.
+let accountLinks;
+let linkCommands;
+if (process.env.ACCOUNT_LINKS_PATH) {
+  try {
+    accountLinks = openAccountLinks(path.resolve(process.env.ACCOUNT_LINKS_PATH));
+    linkCommands = createLinkCommands({ accountLinks, discordGuildId: DISCORD_GUILD_ID });
+  } catch (error) {
+    console.error("Account linking is off because its file could not be read:", error.message);
+  }
+}
 
 function logBridgeMappings() {
   console.log(
@@ -162,7 +180,13 @@ const bridgeController = createBridgeController({
 discord.once("ready", () => {
   console.log(`Discord connected as ${discord.user.tag}`);
   messageActionHandlers?.initializeDiscordPins();
+  if (linkCommands) {
+    discord.guilds.fetch(DISCORD_GUILD_ID)
+      .then((guild) => linkCommands.register(guild))
+      .catch((error) => console.error("Could not add the link commands:", error.message));
+  }
 });
+if (linkCommands) discord.on("interactionCreate", linkCommands.handleInteraction);
 
 const pollTracker = createPollTracker();
 startDiscordVoteSync(discord, pollTracker);
@@ -175,6 +199,8 @@ const handleDiscordMessage = createDiscordMessageHandler({
   discordToWhatsApp,
   getWhatsApp: () => whatsapp,
   messageMap,
+  accountLinks,
+  linkCommands,
 });
 discord.on("messageCreate", handleDiscordMessage);
 discord.on("messageUpdate", handleDiscordMessage.handleUpdate);
@@ -234,6 +260,7 @@ async function connectWhatsApp() {
   });
   whatsapp = socket;
   messageActionHandlers = createMessageActionHandlers({
+    accountLinks,
     routing,
     getContactAliases: bridgeController.getContactAliases,
     baileys,
@@ -248,6 +275,8 @@ async function connectWhatsApp() {
   });
   const handleWhatsAppMessage = createWhatsAppMessageHandler({
     pollTracker,
+    accountLinks,
+    linkCommands,
     routing,
     getContactAliases: bridgeController.getContactAliases,
     baileys,
@@ -266,6 +295,7 @@ async function connectWhatsApp() {
   socket.ev.on("groups.update", updateGroups);
   socket.ev.on("groups.upsert", updateGroups);
   socket.ev.on("creds.update", saveCreds);
+  socket.ev.on("creds.update", ({ me }) => rememberOwnName(whatsappPushNames, me));
   socket.ev.on("messages.update", (updates) =>
     messageActionHandlers.handleWhatsAppMessageUpdates(updates)
   );
@@ -292,6 +322,7 @@ async function connectWhatsApp() {
       if (connection === "open") {
         whatsappConnected = true;
         console.log("WhatsApp connected");
+        rememberOwnName(whatsappPushNames, socket.user);
         const groups = await bridgeController.getGroups();
         for (const group of groups) console.log(group.name, group.id);
       }

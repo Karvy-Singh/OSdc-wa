@@ -4,6 +4,8 @@ const sharp = require("sharp");
 const { discordToWhatsAppMarkdown } = require("./helpers/markdown");
 const { gifToMp4 } = require("./helpers/gif");
 const { fingerprint } = require("./helpers/message-map");
+const { isLinkCommand } = require("./helpers/link-command");
+const { cleanSegment, fillMentions, markMentions } = require("./helpers/mentions");
 const { renderLottieWebp } = require("./helpers/lottie");
 
 const MESSAGE_GROUP_WINDOW_MS = 30_000;
@@ -26,9 +28,8 @@ async function readLottie(response) {
   return Buffer.concat(chunks, size);
 }
 
-function getCleanContent(message, customEmojis) {
-  let cleanContent = message.cleanContent || "";
-  for (const [, userId] of (message.content || "").matchAll(/<@!?(\d+)>/g)) {
+function useDisplayNames(message, content, cleanContent) {
+  for (const [, userId] of content.matchAll(/<@!?(\d+)>/g)) {
     const user = message.mentions?.users.get(userId);
     const member =
       message.mentions?.members?.get(userId) ||
@@ -40,9 +41,19 @@ function getCleanContent(message, customEmojis) {
       );
     }
   }
-  return customEmojis
+  return cleanContent;
+}
+
+function getCleanContent(message, customEmojis, accountLinks) {
+  const marked = accountLinks && markMentions(message, accountLinks, (text) =>
+    useDisplayNames(message, text, cleanSegment(message, text))
+  );
+  const cleanContent = marked?.text ??
+    useDisplayNames(message, message.content || "", message.cleanContent || "");
+  const text = customEmojis
     .reduce((text, [, , name]) => text.replace(`:${name}:`, ""), cleanContent)
     .trim();
+  return { text, names: marked?.names || new Map() };
 }
 
 function getUrlMimeType(url) {
@@ -130,11 +141,11 @@ function isMissingMessage(error) {
   return (error.output?.statusCode ?? error.statusCode ?? error.status) === 404;
 }
 
-function getContent(message) {
+function getContent(message, accountLinks) {
   const customEmojis = [
     ...(message.content || "").matchAll(/<(a?):(\w+):(\d+)>/g),
   ];
-  let text = getCleanContent(message, customEmojis);
+  let { text, names } = getCleanContent(message, customEmojis, accountLinks);
   const media = new Map();
   for (const embed of message.embeds || []) {
     const payload = getEmbedMediaPayload(embed);
@@ -150,7 +161,20 @@ function getContent(message) {
   for (const [id, file] of message.attachments || []) {
     media.set(`file:${file.id || id}`, attachmentPayload(file));
   }
-  return { customEmojis, content: discordToWhatsAppMarkdown(text.trim()), media };
+  const markedContent = discordToWhatsAppMarkdown(text.trim());
+  // Everyone by name, so that linking an account later does not look like an edit.
+  const content = fillMentions(markedContent, names).text;
+  // Two people can have the same name, so their IDs count as well.
+  const mentionedIds = accountLinks
+    ? [...(message.content || "").matchAll(/<@!?(\d+)>/g)].map(([, id]) => id)
+    : [];
+  return {
+    customEmojis,
+    digest: fingerprint([content, ...mentionedIds].join("\0")),
+    markedContent,
+    names,
+    media,
+  };
 }
 
 function createDiscordMessageHandler({
@@ -162,6 +186,8 @@ function createDiscordMessageHandler({
   messageMap,
   convertGif = gifToMp4,
   pollTracker,
+  accountLinks,
+  linkCommands,
 }) {
   const lastSenderByChat = new Map();
   const senderGenerationByChat = new Map();
@@ -217,6 +243,11 @@ function createDiscordMessageHandler({
     return sendMessage(chatId, message, { sticker }, options);
   }
 
+  // The group's members are up to date here, since every send refreshes them.
+  function tagMentions(chatId, { markedContent, names }) {
+    return fillMentions(markedContent, names, accountLinks, routing.getParticipants?.(chatId));
+  }
+
   function handleDiscordMessage(message) {
     const chatId = discordToWhatsApp.get(message.channelId);
     const command = pollTracker && isPollCommand(message.content) && !message.messageSnapshots?.size;
@@ -230,7 +261,7 @@ function createDiscordMessageHandler({
 
   function snapshot(message) {
     return {
-      ...getContent(message),
+      ...getContent(message, accountLinks),
       name: message.member?.displayName || message.author?.displayName,
       revision: message.editedTimestamp || 0,
       hasFiles: Boolean(message.attachments),
@@ -249,12 +280,26 @@ function createDiscordMessageHandler({
     if (shouldIgnore(message)) return;
     const forwardedMessage = message.messageSnapshots?.values().next().value;
     const sourceMessage = forwardedMessage || message;
-    const { customEmojis, content, media } = getContent(sourceMessage);
+    // A forwarded message was not written to the people it mentions.
+    const source = getContent(sourceMessage, forwardedMessage ? undefined : accountLinks);
+    const { customEmojis, media } = source;
     if (!sourceMessage.content && !media.size && !sourceMessage.stickers.size && !sourceMessage.poll) return;
 
     const chatId = discordToWhatsApp.get(message.channelId);
     if (!chatId || !getWhatsApp()) return;
     await routing.refreshGroup(chatId);
+
+    if (linkCommands && !forwardedMessage && isLinkCommand(message.content)) {
+      try {
+        await message.reply({
+          content: linkCommands.handleDiscordMessage(message),
+          allowedMentions: { parse: [] },
+        });
+      } catch (error) {
+        console.error("Could not answer a link command on Discord:", error.message);
+      }
+      return;
+    }
 
     // The command is answered here and never forwarded.
     if (command) {
@@ -287,14 +332,16 @@ function createDiscordMessageHandler({
         message.createdTimestamp - previousMessage.timestamp >=
         MESSAGE_GROUP_WINDOW_MS;
 
+      const { text: body, mentions } = tagMentions(chatId, source);
       const text = showSenderName
-        ? `_*${senderName}*_${content ? `\n${content}` : ""}`
-        : content;
+        ? `_*${senderName}*_${body ? `\n${body}` : ""}`
+        : body;
       let forwarded = false;
 
       if (text) {
-        forwarded = await sendMessage(chatId, message, { text }, sendOptions, {
-          part: "text", header: showSenderName, digest: fingerprint(content), revision,
+        const payload = mentions.length ? { text, mentions } : { text };
+        forwarded = await sendMessage(chatId, message, payload, sendOptions, {
+          part: "text", header: showSenderName, digest: source.digest, revision,
         });
       }
 
@@ -381,15 +428,16 @@ function createDiscordMessageHandler({
   async function syncOutputs(chatId, message, next, outputs) {
     const { id, channelId } = message;
     const canSend = () => routing.toWhatsApp(chatId, channelId) && getWhatsApp() === whatsapp;
-    const { content, media, name, revision } = next;
+    const { digest, media, name, revision } = next;
     const latest = Math.max(...outputs.map(({ bridge }) => bridge.revision || 0));
     if (revision < latest) return;
 
     const parts = new Map(outputs.map((output) => [output.bridge.part, output]));
     const caption = parts.get("text");
     const header = caption?.bridge.header;
-    const text = header ? `_*${name}*_${content ? `\n${content}` : ""}` : content;
-    const digest = fingerprint(content);
+    const { text: body, mentions } = tagMentions(chatId, next);
+    const text = header ? `_*${name}*_${body ? `\n${body}` : ""}` : body;
+    const textPayload = mentions.length ? { text, mentions } : { text };
     const whatsapp = getWhatsApp();
     // Don't erase a link or revoke a file until its replacement has arrived.
     for (const [part, payload] of media) {
@@ -398,13 +446,13 @@ function createDiscordMessageHandler({
       }
     }
     if (text && !caption) {
-      if (!await sendMessage(chatId, message, { text }, undefined, { part: "text", digest, revision })) return;
+      if (!await sendMessage(chatId, message, textPayload, undefined, { part: "text", digest, revision })) return;
     }
     const changedText = text && caption && !caption.missing && digest !== caption.bridge.digest;
     if (changedText) {
       if (!canSend()) return;
       try {
-        await whatsapp.sendMessage(chatId, { text, edit: caption.key });
+        await whatsapp.sendMessage(chatId, { ...textPayload, edit: caption.key });
         caption.message = { extendedTextMessage: { text } };
         caption.bridge.digest = digest;
       } catch (error) {

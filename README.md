@@ -30,6 +30,8 @@ as the name and about of the repo suggests, but it **works on any discord server
 - Unicode reaction additions and removals in both directions
 - Pin and unpin changes in both directions
 - WhatsApp mentions displayed with known contact names when available
+- Discord mentions as real WhatsApp mentions, for people who choose to
+  [link their accounts](#linking-accounts-for-whatsapp-mentions)
 - Static, animated, and Lottie WhatsApp stickers converted to PNG or GIF for
   Discord when possible
 - Discord custom emoji and non-Lottie stickers converted to WhatsApp stickers
@@ -251,6 +253,54 @@ on disk. A control API change saves `version: 2` with arrays in `bridgeMap`
 and per-channel URLs in `webhookUrls`. The saved file (`BRIDGE_CONFIG_PATH`,
 default `bridge-config.json`) takes precedence over `.env` on restart and
 reload. Keep it private because it contains webhook tokens.
+
+## Linking accounts for WhatsApp mentions
+
+By default, mentioning someone on Discord sends their name to WhatsApp as plain
+text. People can link their own accounts to get a real WhatsApp mention instead.
+This is off until you choose a private file for the links in `.env` and restart:
+
+```dotenv
+ACCOUNT_LINKS_PATH=auth_info_baileys/account-links.json
+```
+
+1. A member uses `/link` on Discord. Only they can see the reply, which contains
+   a code that works once and expires after 5 minutes.
+2. They send `!link CODE` from their own WhatsApp account in a bridged group.
+   This proves that the account is theirs. The message is not forwarded.
+3. Mentioning them on Discord now mentions them in WhatsApp groups they are in.
+
+`/unlink` on Discord or `!unlink` in a bridged group removes the link. Linking
+again replaces the old one, and each account can only have one link.
+
+It also works the other way: when someone mentions a linked member on WhatsApp,
+Discord shows them as a Discord mention, but does not notify them.
+
+People stay as plain text if they are not linked, or not in that WhatsApp group.
+So do mentions in code blocks, escaped mentions, and forwarded messages. IDs in a
+Discord message are only used to look up saved links, so they can never reach
+another WhatsApp account. Contact chats do not support linking.
+
+The WhatsApp account that runs the bridge cannot use `!link`, because its own
+messages are ignored to prevent loops. It can be added to the file by hand, but
+its owner gets no notification, since the bridge sends the mention itself.
+
+**Privacy:** the file holds Discord user IDs with their WhatsApp IDs, which can
+contain phone numbers. It is never sent to either platform or written to the
+logs. Keep it private like the session itself. Linking does show the group that
+both accounts belong to the same person: the reply to `!link` includes their
+Discord name, and a WhatsApp mention shows the member the same way as a mention
+typed in that group.
+
+The file can also be edited by hand while the bridge is stopped. Invalid entries
+are skipped:
+
+```json
+{ "links": { "123456789012345678": ["15551234567@s.whatsapp.net"] } }
+```
+
+If the commands do not appear on Discord, invite the bot again with the
+`applications.commands` scope as well as `bot`.
 
 ## Edits and restarts
 

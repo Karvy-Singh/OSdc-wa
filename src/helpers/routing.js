@@ -11,7 +11,7 @@ function createRoutingPolicy({ discordToWhatsApp, getDirection = () => "both", f
   }
 
   function updateGroups(updates) {
-    for (const { id, announce, isCommunityAnnounce } of updates) {
+    for (const { id, announce, isCommunityAnnounce, participants } of updates) {
       if (!id) continue;
       // groups.update also carries partial changes, e.g. a new subject only.
       if (typeof announce !== "boolean" && typeof isCommunityAnnounce !== "boolean") continue;
@@ -20,6 +20,7 @@ function createRoutingPolicy({ discordToWhatsApp, getDirection = () => "both", f
       if (typeof isCommunityAnnounce === "boolean") {
         flags.isCommunityAnnounce = isCommunityAnnounce;
       }
+      if (Array.isArray(participants)) flags.participants = participants;
       groups.set(id, flags);
     }
   }
@@ -55,6 +56,7 @@ function createRoutingPolicy({ discordToWhatsApp, getDirection = () => "both", f
   return {
     updateGroups,
     refreshGroup,
+    getParticipants: (chatId) => groups.get(chatId)?.participants || [],
     replaceGroups(snapshot) {
       pending.clear();
       groups.clear();

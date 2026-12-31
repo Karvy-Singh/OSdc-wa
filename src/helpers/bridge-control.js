@@ -44,6 +44,15 @@ function resolveMappedChatId(whatsappToDiscord, key, getContactAliases) {
   return undefined;
 }
 
+// The bridge skips its own messages, so it cannot learn its name from them.
+// Without the name, a mention of the bridge shows up as a number on Discord.
+function rememberOwnName(pushNames, user) {
+  if (!user?.name) return;
+  for (const jid of [user.id, user.lid].map(normalizeContactJid)) {
+    if (jid) pushNames.set(jid, user.name);
+  }
+}
+
 function badRequest(message, statusCode = 400) {
   const error = new Error(message);
   error.statusCode = statusCode;
@@ -384,5 +393,6 @@ module.exports = {
   isContactJid,
   isGroupJid,
   normalizeContactJid,
+  rememberOwnName,
   resolveMappedChatId,
 };
