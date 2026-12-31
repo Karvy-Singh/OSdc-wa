@@ -4,7 +4,7 @@ const {
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
 const { isLinkCommand } = require("./helpers/link-command");
-const { isPollCommand, replyToPoll, pollResultsText } = require("./helpers/poll-command");
+const { isPollCommand, replyToPoll } = require("./helpers/poll-command");
 const { fingerprint } = require("./helpers/message-map");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -244,11 +244,6 @@ function createWhatsAppMessageHandler({
       return;
     }
 
-    const destinations = mappedDestinations.filter(({ channelId }) =>
-      routing.toDiscord(chatId, channelId)
-    );
-    if (!destinations.length) return;
-
     const source = readWhatsAppMessage(baileys, whatsappMessage, pushNames, accountLinks);
     if (!source) return;
     const { body, content } = source;
@@ -261,7 +256,7 @@ function createWhatsAppMessageHandler({
       );
       const text = linkCommands.handleWhatsAppMessage(content, senderJids, whatsappMessageId);
       // Do not post in a group where the bridge may not send.
-      if (!text || !destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
+      if (!text || !channels.some((channelId) => routing.toWhatsApp(chatId, channelId))) return;
       try {
         await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
       } catch (error) {

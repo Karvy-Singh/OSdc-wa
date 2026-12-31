@@ -7,7 +7,9 @@ const { createMessageMap } = require("../src/helpers/message-map");
 const { createRoutingPolicy } = require("../src/helpers/routing");
 const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
-function createHarness({ disabledChannels = new Set(), getContactAliases, pushNames, accountLinks, routing } = {}) {
+function createHarness({
+  disabledChannels = new Set(), getContactAliases, routing, pushNames, accountLinks,
+} = {}) {
   const webhookCalls = [];
   const channelCalls = [];
   const links = [];
