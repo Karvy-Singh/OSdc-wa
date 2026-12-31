@@ -25,16 +25,16 @@ test("reads every voter's choices from Discord", async () => {
   const poll = trackPoll();
   await refreshDiscordVotes(fakeDiscord([["alice", "bob"], ["bob"]]), poll);
 
-  assert.deepEqual([...poll.votes.discord.get("alice")], [0]);
-  assert.deepEqual([...poll.votes.discord.get("bob")], [0, 1]);
+  assert.deepEqual([...poll.mirrors[0].votes.get("alice")], [0]);
+  assert.deepEqual([...poll.mirrors[0].votes.get("bob")], [0, 1]);
 });
 
 test("keeps the old votes when Discord fails", async (t) => {
   t.mock.method(console, "error", () => {});
   const poll = trackPoll();
-  poll.votes.discord.set("alice", new Set([0]));
+  poll.mirrors[0].votes.set("alice", new Set([0]));
   const discord = { channels: { fetch: async () => { throw new Error("offline"); } } };
   await refreshDiscordVotes(discord, poll);
 
-  assert.equal(poll.votes.discord.size, 1);
+  assert.equal(poll.mirrors[0].votes.size, 1);
 });

@@ -91,6 +91,7 @@ const { whatsappToDiscord, discordToWhatsApp, webhooks, discordWebhookIds } = br
 const messageMap = createMessageMap(process.env.MESSAGE_MAP_PATH, (chatId) => whatsappToDiscord.get(chatId));
 const routing = createRoutingPolicy({
   discordToWhatsApp,
+  getDirection: bridgeMappings.getDirection,
   fetchGroup: (chatId) => whatsappConnected ? whatsapp.groupMetadata(chatId) : undefined,
 });
 

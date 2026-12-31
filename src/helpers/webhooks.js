@@ -1,5 +1,6 @@
 function createDiscordWebhooks({
   channelIds,
+  directions,
   webhookUrls,
   fallbackUrl,
   createWebhook,
@@ -12,6 +13,7 @@ function createDiscordWebhooks({
   for (const channelId of targets) {
     const url = webhookUrls.get(channelId) || (targets.size === 1 ? fallbackUrl : undefined);
     if (!url) {
+      if (directions?.get(channelId) === "discord-to-whatsapp") continue;
       logger.warn(
         `No Discord webhook configured for channel ${channelId}; ` +
         "WhatsApp -> Discord forwarding is disabled for this pair"

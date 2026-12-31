@@ -4,9 +4,10 @@ const sharp = require("sharp");
 
 const { rememberOwnName } = require("../src/helpers/bridge-control");
 const { createMessageMap } = require("../src/helpers/message-map");
+const { createRoutingPolicy } = require("../src/helpers/routing");
 const { createWhatsAppMessageHandler } = require("../src/whatsapp-to-discord");
 
-function createHarness({ disabledChannels = new Set(), getContactAliases, pushNames, accountLinks } = {}) {
+function createHarness({ disabledChannels = new Set(), getContactAliases, pushNames, accountLinks, routing } = {}) {
   const webhookCalls = [];
   const channelCalls = [];
   const links = [];
@@ -63,7 +64,7 @@ function createHarness({ disabledChannels = new Set(), getContactAliases, pushNa
     whatsapp,
     whatsappToDiscord,
     getContactAliases,
-    routing: {
+    routing: routing || {
       toDiscord(chatId, channelId) {
         const mapping = whatsappToDiscord.get(chatId);
         return mapping?.includes(channelId) && !disabledChannels.has(channelId);
@@ -108,6 +109,14 @@ test("only manual own messages invalidate context among ignored messages", async
   assert.equal(webhookCalls.length, 0);
   assert.equal(links.length, 0);
   assert.deepEqual(invalidatedChats, ["chat-a"]);
+});
+
+test("manual WhatsApp activity resets sender grouping even without a Discord webhook", async () => {
+  const { handler, webhooks, invalidatedChats } = createHarness();
+  webhooks.clear();
+  await handler(whatsappMessage({ conversation: "hello" }));
+  await handler(whatsappMessage({ conversation: "own" }, { key: { fromMe: true } }));
+  assert.deepEqual(invalidatedChats, ["chat-a", "chat-a"]);
 });
 
 test("mirrors a WhatsApp contact alias once to each configured Discord channel", async () => {
@@ -155,6 +164,31 @@ test("forwards converted text through the webhook with sender identity and safe 
   }]);
   assert.deepEqual(links[0], ["webhook-1", "chat-a", incoming, "channel-a"]);
   assert.deepEqual(invalidatedChats, ["chat-a"]);
+});
+
+test("a direction change during a send blocks new messages but keeps the delivered copy linked", async () => {
+  let direction = "both";
+  const routing = createRoutingPolicy({
+    discordToWhatsApp: new Map([["channel-a", "chat-a"]]),
+    getDirection: () => direction,
+  });
+  const { handler, webhookCalls, webhooks } = createHarness({ routing });
+  const webhook = webhooks.get("channel-a");
+  const send = webhook.send;
+  webhook.send = async (payload) => {
+    const sent = await send(payload);
+    if (payload.content === "first") direction = "discord-to-whatsapp";
+    return sent;
+  };
+  const deliver = (id) => handler(whatsappMessage({ conversation: id }, { key: { id } }));
+
+  await deliver("first");
+  await deliver("blocked");
+  direction = "whatsapp-to-discord";
+  await deliver("first"); // replay after reopening
+  await deliver("last");
+
+  assert.deepEqual(webhookCalls.map(({ content }) => content), ["first", "last"]);
 });
 
 test("routes each WhatsApp chat through its channel webhook", async () => {

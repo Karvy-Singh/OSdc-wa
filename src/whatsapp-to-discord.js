@@ -4,7 +4,7 @@ const {
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
 const { isLinkCommand } = require("./helpers/link-command");
-const { isPollCommand, pollResultsText } = require("./helpers/poll-command");
+const { isPollCommand, replyToPoll, pollResultsText } = require("./helpers/poll-command");
 const { fingerprint } = require("./helpers/message-map");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -216,10 +216,7 @@ function createWhatsAppMessageHandler({
       getContactAliases
     );
     if (!chatId || messageMap.isRevoked(chatId, whatsappMessageId)) return;
-    const mappedDestinations = (whatsappToDiscord.get(chatId) || [])
-      .map((channelId) => ({ channelId, webhook: webhooks.get(channelId) }))
-      .filter(({ webhook }) => webhook);
-    if (!mappedDestinations.length) return;
+    const channels = whatsappToDiscord.get(chatId) || [];
 
     const isGroupChat =
       isGroupJid(rawChatId) ||
@@ -275,19 +272,23 @@ function createWhatsAppMessageHandler({
 
     // The command is answered here and never forwarded.
     if (pollTracker && isPollCommand(content)) {
-      // Do not post in a group where the bridge may not send.
-      if (!destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
       try {
-        const text = await pollResultsText({
-          discord,
-          pollTracker,
-          platform: "whatsapp",
-          messageId: body?.contextInfo?.stanzaId,
-        });
-        await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
+        await routing.refreshGroup(chatId);
+        const poll = pollTracker.find("whatsapp", body?.contextInfo?.stanzaId);
+        await replyToPoll({ routing, chatId, channels, discord, pollTracker, poll },
+          (text) => whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage }));
       } catch (error) {
         console.error("Could not send poll results to WhatsApp:", error.message);
       }
+      return;
+    }
+
+    const destinations = channels
+      .filter((id) => routing.toDiscord(chatId, id))
+      .map((channelId) => ({ channelId, webhook: webhooks.get(channelId) }))
+      .filter(({ webhook }) => webhook);
+    if (!destinations.length) {
+      invalidateDiscordSenderContext(chatId);
       return;
     }
 
@@ -389,6 +390,7 @@ function createWhatsAppMessageHandler({
 
         if (poll) {
           pollTracker?.track({
+            chatId,
             discordId: sentMessage.id,
             whatsappId: whatsappMessageId,
             channelId,
@@ -407,7 +409,9 @@ function createWhatsAppMessageHandler({
           });
         }
 
-        if (messageMap.isRevoked(chatId, whatsappMessageId) || routing.toDiscord(chatId, channelId)) {
+        // A direction change cannot undo a send Discord already accepted.
+        const stillMapped = whatsappToDiscord.get(chatId)?.includes(channelId);
+        if (stillMapped || messageMap.isRevoked(chatId, whatsappMessageId)) {
           messageMap.link(sentMessage.id, chatId, {
             ...whatsappMessage,
             bridge: {

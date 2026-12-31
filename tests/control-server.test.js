@@ -141,6 +141,7 @@ test("pin forwarding follows mappings added and removed over the socket", async 
     whatsappToDiscord,
     discordToWhatsApp,
     routing: {
+      acceptsDiscord: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
       refreshGroup() {},
       toDiscord: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
       toWhatsApp: (chatId, channelId) => discordToWhatsApp.get(channelId) === chatId,
