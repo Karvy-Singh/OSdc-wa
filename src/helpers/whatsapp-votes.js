@@ -53,7 +53,7 @@ function recordWhatsAppVote({ baileys, pollTracker, message, me }) {
   const choices = poll.options
     .map((name, index) => (selected.has(hash(name)) ? index : -1))
     .filter((index) => index >= 0);
-  poll.votes.whatsapp.set(voterId, new Set(choices));
+  pollTracker.setVote(poll, "whatsapp", voterId, choices);
   poll.updatedAt = Date.now();
 }
 

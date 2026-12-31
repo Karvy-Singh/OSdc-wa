@@ -2,7 +2,8 @@ const SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const PAGE_SIZE = 100;
 const { POLL_LIFETIME_MS } = require("./poll-tracker");
 
-async function addMirrorVotes(discord, { channelId, discordId }, votes) {
+async function fetchMirrorVotes(discord, { channelId, discordId }) {
+  const votes = new Map();
   const channel = await discord.channels.fetch(channelId);
   // force skips the cache so that the answers are current.
   const message = await channel.messages.fetch({ message: discordId, force: true });
@@ -20,24 +21,18 @@ async function addMirrorVotes(discord, { channelId, discordId }, votes) {
       }
     } while (page.size === PAGE_SIZE);
   }
-}
-
-// A person who votes on two copies of a poll counts once per option.
-async function fetchDiscordVotes(discord, poll) {
-  const votes = new Map();
-  for (const mirror of poll.mirrors) {
-    await addMirrorVotes(discord, mirror, votes);
-  }
   return votes;
 }
 
-// The old votes are kept if Discord cannot be read.
-async function refreshDiscordVotes(discord, poll) {
-  try {
-    poll.votes.discord = await fetchDiscordVotes(discord, poll);
-    poll.updatedAt = Date.now();
-  } catch (error) {
-    console.error("Could not read Discord poll votes:", error.message);
+// Keep the last votes for a copy if Discord cannot read it.
+async function refreshDiscordVotes(discord, poll, mirrors = poll.mirrors) {
+  for (const mirror of mirrors) {
+    try {
+      mirror.votes = await fetchMirrorVotes(discord, mirror);
+      poll.updatedAt = Date.now();
+    } catch (error) {
+      console.error("Could not read Discord poll votes:", error.message);
+    }
   }
 }
 

@@ -3,7 +3,7 @@ const {
   normalizeContactJid,
   resolveMappedChatId,
 } = require("./helpers/bridge-control");
-const { isPollCommand, canReplyToPoll, pollResultsText } = require("./helpers/poll-command");
+const { isPollCommand, replyToPoll } = require("./helpers/poll-command");
 const { fingerprint } = require("./helpers/message-map");
 const { renderLottieGif } = require("./helpers/lottie");
 const { whatsappToDiscordMarkdown } = require("./helpers/markdown");
@@ -251,11 +251,8 @@ function createWhatsAppMessageHandler({
     if (pollTracker && isPollCommand(content)) {
       try {
         const poll = pollTracker.find("whatsapp", body?.contextInfo?.stanzaId);
-        const canReply = () => canReplyToPoll(routing, chatId, destinations, poll);
-        if (!canReply()) return;
-        const text = await pollResultsText({ discord, pollTracker, poll });
-        if (!canReply()) return;
-        await whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage });
+        await replyToPoll({ routing, chatId, routes: destinations, discord, pollTracker, poll },
+          (text) => whatsapp.sendMessage(rawChatId, { text }, { quoted: whatsappMessage }));
       } catch (error) {
         console.error("Could not send poll results to WhatsApp:", error.message);
       }

@@ -10,7 +10,7 @@ function createPollTracker({ now = Date.now } = {}) {
 
   // Both message IDs point to the same poll.
   function track({ options, postedAt, ...details }) {
-    const mirror = { discordId: details.discordId, channelId: details.channelId };
+    const mirror = { discordId: details.discordId, channelId: details.channelId, votes: new Map() };
     const existing = polls.get(`whatsapp:${details.whatsappId}`);
     if (existing) {
       existing.mirrors.push(mirror);
@@ -23,7 +23,7 @@ function createPollTracker({ now = Date.now } = {}) {
       options: [...options],
       createdAt: postedAt || now(),
       updatedAt: postedAt || now(),
-      votes: { discord: new Map(), whatsapp: new Map() },
+      whatsappVotes: new Map(),
     };
     polls.set(`discord:${poll.discordId}`, poll);
     polls.set(`whatsapp:${poll.whatsappId}`, poll);
@@ -36,8 +36,9 @@ function createPollTracker({ now = Date.now } = {}) {
 
   // A new vote replaces the voter's old one. An empty list removes it.
   function setVote(poll, platform, voterId, choices) {
-    if (choices.length) poll.votes[platform].set(voterId, new Set(choices));
-    else poll.votes[platform].delete(voterId);
+    const votes = platform === "whatsapp" ? poll.whatsappVotes : poll.mirrors[0].votes;
+    if (choices.length) votes.set(voterId, new Set(choices));
+    else votes.delete(voterId);
   }
 
   // Only the polls that still collect votes.
@@ -45,13 +46,18 @@ function createPollTracker({ now = Date.now } = {}) {
     return [...new Set(polls.values())].filter((poll) => !isEnded(poll));
   }
 
-  function results(poll) {
-    const counts = poll.options.map((name) => ({ name, votes: 0 }));
-    for (const voters of Object.values(poll.votes)) {
-      for (const choices of voters.values()) {
-        for (const index of choices) {
-          if (counts[index]) counts[index].votes += 1;
-        }
+  function results(poll, mirrors = poll.mirrors) {
+    // Count a Discord user once per option, even if they voted in two channels.
+    const discord = poll.options.map(() => new Set());
+    for (const mirror of mirrors) {
+      for (const [user, choices] of mirror.votes) {
+        for (const index of choices) discord[index]?.add(user);
+      }
+    }
+    const counts = poll.options.map((name, i) => ({ name, votes: discord[i].size }));
+    for (const choices of poll.whatsappVotes.values()) {
+      for (const index of choices) {
+        if (counts[index]) counts[index].votes += 1;
       }
     }
     return counts;

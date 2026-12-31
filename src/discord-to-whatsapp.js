@@ -1,5 +1,5 @@
 const { StickerFormatType } = require("discord.js");
-const { isPollCommand, canReplyToPoll, pollResultsText } = require("./helpers/poll-command");
+const { isPollCommand, replyToPoll } = require("./helpers/poll-command");
 const sharp = require("sharp");
 const { discordToWhatsAppMarkdown } = require("./helpers/markdown");
 const { gifToMp4 } = require("./helpers/gif");
@@ -254,11 +254,8 @@ function createDiscordMessageHandler({
     if (pollTracker && !forwardedMessage && isPollCommand(message.content)) {
       try {
         const poll = pollTracker.find("discord", message.reference?.messageId);
-        const canReply = () => canReplyToPoll(routing, chatId, [message], poll);
-        if (!canReply()) return;
-        const content = await pollResultsText({ discord: message.client, pollTracker, poll });
-        if (!canReply()) return;
-        await message.reply({ content, allowedMentions: { parse: [] } });
+        await replyToPoll({ routing, chatId, routes: [message], discord: message.client, pollTracker, poll },
+          (content) => message.reply({ content, allowedMentions: { parse: [] } }));
       } catch (error) {
         console.error("Could not send poll results to Discord:", error.message);
       }
