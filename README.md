@@ -203,7 +203,9 @@ bridge handles each destination separately.
   local match, the reply appears as a regular message. A reply to either
   mirror on Discord quotes the same WhatsApp original.
 - WhatsApp text edits, revocations, reactions and pins apply to all linked
-  copies. Removing a mirror in A leaves the WhatsApp original and B intact.
+  copies. Deleting a Discord copy leaves the WhatsApp original intact while
+  another linked copy exists. Deleting the last copy requests deletion on
+  WhatsApp only if the channel can send to that chat.
   Replayed events skip locally removed copies while their links are cached.
   Deleting a Discord author's original
   post still revokes its WhatsApp outputs.

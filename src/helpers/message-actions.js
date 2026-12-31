@@ -242,14 +242,18 @@ function createMessageActionHandlers({
     whatsappReactions.delete(message.id);
     const source = messageMap.getWhatsAppMessage(message.id);
     if (!source) return;
-    // A moderator removing one mirror must not revoke the shared original.
+    if (!allowed) return messageMap.removeMirror(message.id);
     const chatId = messageMap.getChatId(message.id);
-    if (!allowed || (!source.key.fromMe && whatsappToDiscord.get(chatId)?.length > 1)) {
-      return messageMap.removeMirror(message.id);
-    }
     await routing.refreshGroup(chatId);
-    if (!source.key.fromMe && !routing.toWhatsApp(chatId, message.channelId)) {
-      return messageMap.removeMirror(message.id);
+    if (!source.key.fromMe) {
+      // Wait for pending deliveries and protect the original only if another copy exists.
+      let shared = false;
+      await forEachCopy(chatId, source.key.id, (_, id) => {
+        if (id !== message.id) shared = true;
+      });
+      if (shared || !routing.toWhatsApp(chatId, message.channelId)) {
+        return messageMap.removeMirror(message.id);
+      }
     }
 
     const whatsappMessages = messageMap.unlinkDiscordMessage(message.id);

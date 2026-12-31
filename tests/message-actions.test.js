@@ -150,6 +150,25 @@ test("deleting the Discord copy revokes a message that came from WhatsApp", asyn
   assert.deepEqual(sent, [{ chatId: "chat-a", payload: { delete: message.key } }]);
 });
 
+test("adding a send-only channel still lets the only Discord copy revoke WhatsApp spam", async () => {
+  const { forward, handlers, sent, discordToWhatsApp, whatsappToDiscord, webhooks, webhook, messageMap } =
+    createHarness(undefined, (_, id) => id === "announcements" ? "discord-to-whatsapp" : "both");
+  const remove = async (id) => {
+    const { key } = waMessage(id);
+    webhook.send = async () => ({ id: "mod-" + id });
+    await forward({ key, message: { conversation: "spam" } });
+    assert.equal(messageMap.getDiscordMessageId("chat-a", id, "channel-a"), "mod-" + id);
+    assert.equal(messageMap.getDiscordMessageId("chat-a", id, "announcements"), undefined);
+    await handlers.handleDiscordMessageDelete({ id: "mod-" + id, channelId: "channel-a", guildId: "guild-a" });
+  };
+  await remove("first");
+  discordToWhatsApp.set("announcements", "chat-a");
+  whatsappToDiscord.get("chat-a").push("announcements");
+  webhooks.set("announcements", { send: async () => ({ id: "discord-2" }) });
+  await remove("second");
+  assert.deepEqual(sent.map(({ payload }) => payload.delete.id), ["first", "second"]);
+});
+
 test("deleting one WhatsApp part of a Discord message deletes the source", async () => {
   const { handlers, messageMap, deleted, sent } = createHarness();
   const photo = waMessage("wa-2");
@@ -737,6 +756,44 @@ test("edits and revocations use the matching webhook and message in every channe
     await handlers.handleDiscordMessageDelete({ id, channelId, guildId: "guild-a" });
   }
   assert.deepEqual(a.sent, []);
+});
+
+test("a second copy linked during the group check protects the WhatsApp original", async () => {
+  const { a, handlers } = fanOutHarness();
+  a.messageMap.unlinkChannel("chat-a", "channel-b");
+  a.routing.refreshGroup = async () => {
+    a.messageMap.link("discord-2", "chat-a", waMessage(), "channel-b");
+  };
+  await handlers.handleDiscordMessageDelete({ id: "discord-1", channelId: "channel-a", guildId: "guild-a" });
+  assert.deepEqual(a.sent, []);
+  assert.ok(a.messageMap.getWhatsAppMessage("discord-2"));
+});
+
+test("a channel switched to send-only still holds its earlier copy", async () => {
+  let direction = "both";
+  const { a, handlers, key } = fanOutHarness((_, id) => id === "channel-b" ? direction : "both");
+  direction = "discord-to-whatsapp";
+  await handlers.handleDiscordMessageDelete({ id: "discord-1", channelId: "channel-a", guildId: "guild-a" });
+  assert.deepEqual(a.sent, []);
+  assert.equal(a.messageMap.getDiscordMessageId("chat-a", key.id, "channel-b"), "discord-2");
+});
+
+test("a removed copy does not block the last moderator, and receive-only cannot revoke", async () => {
+  const { a, handlers, key } = fanOutHarness((_, id) => id === "channel-b" ? "whatsapp-to-discord" : "both");
+  await handlers.handleDiscordMessageDelete({ id: "discord-2", channelId: "channel-b", guildId: "guild-a" });
+  assert.deepEqual(a.sent, []);
+  await handlers.handleDiscordMessageDelete({ id: "discord-1", channelId: "channel-a", guildId: "guild-a" });
+  assert.deepEqual(a.sent, [{ chatId: "chat-a", payload: { delete: key } }]);
+});
+
+test("the only copy cannot revoke after switching to receive-only", async () => {
+  let direction = "both";
+  const { handlers, messageMap, sent } = createHarness(undefined, () => direction);
+  messageMap.link("discord-1", "chat-a", waMessage(), "channel-a");
+  direction = "whatsapp-to-discord";
+  await handlers.handleDiscordMessageDelete({ id: "discord-1", channelId: "channel-a", guildId: "guild-a" });
+  assert.deepEqual(sent, []);
+  assert.equal(messageMap.getWhatsAppMessage("discord-1"), undefined);
 });
 
 test("deleting a mirror leaves the other copy linked and the original intact", async () => {
