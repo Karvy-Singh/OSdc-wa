@@ -100,16 +100,19 @@ function readWhatsAppMessage(baileys, whatsappMessage, pushNames = new Map(), ac
   if (/^poll(CreationMessage|ResultSnapshotMessage)/.test(type)) {
     content = formatPoll(type, body);
   }
+  const mentions = new Map();
   for (const mentionedJid of body?.contextInfo?.mentionedJid || []) {
     // Discord shows a linked member by their name there. Nobody is pinged,
     // because every message is sent without allowed mentions.
     const discordId = accountLinks?.findDiscordId(mentionedJid);
     const pushName = pushNames.get(mentionedJid);
     if (discordId || pushName) {
-      const mention = `@${mentionedJid.split("@")[0].split(":")[0]}`;
-      content = content.split(mention).join(discordId ? `<@${discordId}>` : `@${pushName}`);
+      const number = mentionedJid.split("@")[0].split(":")[0];
+      mentions.set(number, discordId ? `<@${discordId}>` : `@${pushName}`);
     }
   }
+  // Look up whole numbers, so that @12345 does not match the start of @123456.
+  content = content.replace(/@(\d+)/g, (mention, number) => mentions.get(number) ?? mention);
   if (!content && !hasMedia) return;
 
   const file = body?.fileSha256 || body?.fileEncSha256 ||
@@ -254,10 +257,12 @@ function createWhatsAppMessageHandler({
     const { body, content } = source;
 
     if (linkCommands && isGroupChat && isLinkCommand(content)) {
-      const text = linkCommands.handleWhatsAppMessage(content, [
-        whatsappMessage.key.participant,
-        whatsappMessage.key.participantAlt,
-      ], whatsappMessageId);
+      // The link may be saved under the account's other ID, so use every known one.
+      const { participant, participantAlt } = whatsappMessage.key;
+      const senderJids = [participant, participantAlt].flatMap((jid) =>
+        jid ? [jid, ...(getContactAliases?.(jid) || [])] : []
+      );
+      const text = linkCommands.handleWhatsAppMessage(content, senderJids, whatsappMessageId);
       // Do not post in a group where the bridge may not send.
       if (!text || !destinations.some(({ channelId }) => routing.toWhatsApp(chatId, channelId))) return;
       try {

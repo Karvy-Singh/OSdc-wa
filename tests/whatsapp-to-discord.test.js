@@ -247,6 +247,26 @@ test("shows a linked member as a silent Discord mention, whatever their WhatsApp
   assert.deepEqual(webhookCalls[0].allowedMentions, { parse: [] });
 });
 
+test("a mention only replaces its own whole number", async () => {
+  const { handler, webhookCalls } = createHarness({
+    // One name looks like another person's mention.
+    pushNames: new Map([["12345@lid", "Short"], ["777@lid", "@12345"]]),
+    accountLinks: { findDiscordId: (jid) => jid === "123456@lid" ? "123456789012345678" : undefined },
+  });
+  const cases = [
+    ["@12345 @123456", ["12345@lid", "123456@lid"], "@Short <@123456789012345678>"],
+    ["@123456 @12345", ["123456@lid", "12345@lid"], "<@123456789012345678> @Short"],
+    ["@123456 is not mentioned", ["12345@lid"], "@123456 is not mentioned"],
+    ["@777, @12345@12345!", ["777@lid", "12345@lid"], "@@12345, @Short@Short!"],
+  ];
+  for (const [index, [text, mentionedJid]] of cases.entries()) {
+    await handler(whatsappMessage({
+      extendedTextMessage: { text, contextInfo: { mentionedJid } },
+    }, { key: { id: `wa-${index}` } }));
+  }
+  assert.deepEqual(webhookCalls.map(({ content }) => content), cases.map(([, , expected]) => expected));
+});
+
 test("sends mapped replies through the channel with an embed and reply reference", async () => {
   const { channelCalls, handler, webhookCalls } = createHarness();
   await handler(whatsappMessage({

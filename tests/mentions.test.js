@@ -234,6 +234,41 @@ test("link commands on WhatsApp use the real sender and are not forwarded", asyn
   assert.deepEqual(forwarded, []);
 });
 
+test("a link can be removed from the same account's other WhatsApp ID", async () => {
+  // Saved by phone number only, as when the file was edited by hand.
+  const links = new Map([[ALICE, [ALICE_PHONE]], [BOB, [BOB_PHONE]]]);
+  const sent = [];
+  const handler = createWhatsAppMessageHandler({
+    baileys: { normalizeMessageContent: (content) => content, getContentType: (content) => Object.keys(content)[0] },
+    webhooks: new Map([["channel-a", { send: () => assert.fail("a command was forwarded") }]]),
+    whatsapp: { sendMessage: async (chatId, { text }) => sent.push(text) },
+    whatsappToDiscord: new Map([[GROUP, ["channel-a"]]]),
+    routing: { toDiscord: () => true, toWhatsApp: () => true },
+    messageMap: createMessageMap(),
+    getContactAliases: (jid) => jid === ALICE_LID ? [ALICE_LID, ALICE_PHONE] : [],
+    linkCommands: createLinkCommands({
+      accountLinks: {
+        unlinkWhatsApp(jids) {
+          const found = [...links].find(([, linked]) => linked.some((jid) => jids.includes(jid)));
+          return Boolean(found) && links.delete(found[0]);
+        },
+      },
+      discordGuildId: "guild-a",
+    }),
+  });
+  const unlink = (id, participant) => handler({
+    key: { remoteJid: GROUP, id, participant },
+    message: { conversation: "!unlink" },
+  });
+
+  await unlink("in-1", "404@lid");
+  assert.deepEqual([...links.keys()], [ALICE, BOB]);
+  await unlink("in-2", ALICE_LID);
+  assert.deepEqual([...links.keys()], [BOB]);
+  assert.match(sent[0], /no linked/);
+  assert.match(sent[1], /no longer linked/);
+});
+
 test("different commands both run, and a repeated one gets no reply", async () => {
   const sent = [];
   const links = new Map([[ALICE, [ALICE_LID]]]);
