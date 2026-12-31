@@ -281,8 +281,8 @@ So do mentions in code blocks, escaped mentions, and forwarded messages. IDs in 
 Discord message are only used to look up saved links, so they can never reach
 another WhatsApp account. Contact chats do not support linking.
 
-The WhatsApp account that runs the bridge cannot use `!link`, because its own
-messages are ignored to prevent loops. It can be added to the file by hand, but
+The WhatsApp account that runs the bridge cannot use `!link`, because messages
+from Discord are sent by that account too. It can be added to the file by hand, but
 its owner gets no notification, since the bridge sends the mention itself.
 
 **Privacy:** the file holds Discord user IDs with their WhatsApp IDs, which can

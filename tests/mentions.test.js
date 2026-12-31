@@ -205,7 +205,7 @@ test("link commands on WhatsApp use the real sender and are not forwarded", asyn
   const seen = [];
   const sent = [];
   const forwarded = [];
-  const routing = { toDiscord: () => true, toWhatsApp: () => true };
+  const routing = { refreshGroup() {}, toDiscord: () => true, toWhatsApp: () => true };
   const handler = createWhatsAppMessageHandler({
     baileys: { normalizeMessageContent: (content) => content, getContentType: (content) => Object.keys(content)[0] },
     webhooks: new Map([["channel-a", { send: async (payload) => { forwarded.push(payload); return { id: "1" }; } }]]),
@@ -213,16 +213,20 @@ test("link commands on WhatsApp use the real sender and are not forwarded", asyn
     whatsappToDiscord: new Map([[GROUP, ["channel-a"]]]),
     routing,
     messageMap: createMessageMap(),
-    linkCommands: { handleWhatsAppMessage: (...args) => { seen.push(args); return "done"; } },
+    linkCommands: {
+      handleWhatsAppMessage: (...args) => { seen.push(args); return "done"; },
+      handleOwnMessage: () => "own account",
+    },
   });
   const command = (key = {}) => ({
     key: { remoteJid: GROUP, id: "in-1", participant: ALICE_LID, participantAlt: ALICE_PHONE, ...key },
     message: { conversation: "!link ABCD2345" },
   });
 
-  // The bridge's own messages include text that people wrote on Discord.
-  await handler(command({ fromMe: true }));
-  assert.deepEqual([seen, sent], [[], []]);
+  // The bridge's own account never reaches the code check.
+  await handler(command({ fromMe: true, id: "own" }));
+  assert.deepEqual([seen, sent.map(([, { text }]) => text)], [[], ["own account"]]);
+  sent.length = 0;
 
   await handler(command());
   assert.deepEqual(seen, [["!link ABCD2345", [ALICE_LID, ALICE_PHONE], "in-1"]]);
@@ -234,6 +238,36 @@ test("link commands on WhatsApp use the real sender and are not forwarded", asyn
   assert.deepEqual(forwarded, []);
 });
 
+test("the first link command after a restart gets a reply", async () => {
+  // Group permissions are unknown until the bridge asks for them.
+  const sent = [];
+  let announce = false;
+  const discordToWhatsApp = new Map([["channel-a", GROUP]]);
+  const handler = createWhatsAppMessageHandler({
+    baileys: { normalizeMessageContent: (content) => content, getContentType: (content) => Object.keys(content)[0] },
+    webhooks: new Map([["channel-a", { send: () => assert.fail("a command was forwarded") }]]),
+    whatsapp: { sendMessage: async (chatId, { text }) => sent.push(text) },
+    whatsappToDiscord: new Map([[GROUP, ["channel-a"]]]),
+    routing: createRoutingPolicy({
+      discordToWhatsApp,
+      fetchGroup: async () => ({ id: GROUP, announce, isCommunityAnnounce: false, participants: [] }),
+    }),
+    messageMap: createMessageMap(),
+    linkCommands: { handleWhatsAppMessage: () => "done", handleOwnMessage: () => "own account" },
+  });
+  const write = (id, key) => handler({
+    key: { remoteJid: GROUP, id, participant: ALICE_LID, ...key },
+    message: { conversation: "!link ABCD2345" },
+  });
+
+  await write("in-1");
+  await write("in-2", { fromMe: true });
+  assert.deepEqual(sent, ["done", "own account"]);
+  announce = true;
+  await write("in-3");
+  assert.equal(sent.length, 2, "no reply where only admins can post");
+});
+
 test("a link can be removed from the same account's other WhatsApp ID", async () => {
   // Saved by phone number only, as when the file was edited by hand.
   const links = new Map([[ALICE, [ALICE_PHONE]], [BOB, [BOB_PHONE]]]);
@@ -243,7 +277,7 @@ test("a link can be removed from the same account's other WhatsApp ID", async ()
     webhooks: new Map([["channel-a", { send: () => assert.fail("a command was forwarded") }]]),
     whatsapp: { sendMessage: async (chatId, { text }) => sent.push(text) },
     whatsappToDiscord: new Map([[GROUP, ["channel-a"]]]),
-    routing: { toDiscord: () => true, toWhatsApp: () => true },
+    routing: { refreshGroup() {}, toDiscord: () => true, toWhatsApp: () => true },
     messageMap: createMessageMap(),
     getContactAliases: (jid) => jid === ALICE_LID ? [ALICE_LID, ALICE_PHONE] : [],
     linkCommands: createLinkCommands({
@@ -277,7 +311,7 @@ test("different commands both run, and a repeated one gets no reply", async () =
     webhooks: new Map([["channel-a", { send: () => assert.fail("a command was forwarded") }]]),
     whatsapp: { sendMessage: async (chatId, { text }) => sent.push(text) },
     whatsappToDiscord: new Map([[GROUP, ["channel-a"]]]),
-    routing: { toDiscord: () => true, toWhatsApp: () => true },
+    routing: { refreshGroup() {}, toDiscord: () => true, toWhatsApp: () => true },
     messageMap: createMessageMap(),
     linkCommands: createLinkCommands({
       accountLinks: { unlinkWhatsApp: () => links.delete(ALICE) },

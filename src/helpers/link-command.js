@@ -13,11 +13,20 @@ const DISCORD_COMMANDS = [
   { name: "unlink", description: "Remove the link to your WhatsApp account" },
 ];
 
-// Copying the code from Discord can bring its formatting along, so that is
-// dropped from both ends. Returns undefined for any other text.
+const INVISIBLE_CHARACTERS = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const COMMAND_WITH_CODE = new RegExp(`^[!/]\\s*link\\s+([a-z0-9]{${CODE_LENGTH}})$`, "i");
+
+// Copying the code from Discord can bring its formatting along, or the whole
+// reply around it. Returns undefined for any other text.
 function readLinkCommand(text) {
-  const command = (text || "").replace(/^[\s`*_~]+|[\s`*_~]+$/g, "");
-  const match = command.match(/^!(?:(link)(?:\s+(\S+))?|unlink)$/i);
+  const [message, ...lines] = [text || "", ...(text || "").split("\n")].map((part) =>
+    part.replace(INVISIBLE_CHARACTERS, "").replace(/^[\s`*_~]+|[\s`*_~]+$/g, "")
+  );
+  for (const line of [message, ...lines]) {
+    const code = line.match(COMMAND_WITH_CODE)?.[1];
+    if (code) return { name: "link", code: code.toUpperCase() };
+  }
+  const match = message.match(/^!\s*(?:(link)(?:\s+(\S+))?|unlink)$/i);
   if (!match) return undefined;
   return match[1] ? { name: "link", code: match[2]?.toUpperCase() } : { name: "unlink" };
 }
@@ -124,6 +133,15 @@ function createLinkCommands({ accountLinks, discordGuildId, now = Date.now }) {
       cancelCodes(message.author.id);
       pending.delete(readLinkCommand(message.content)?.code);
       return "Send that in the WhatsApp group, not here. Use `/link` to get a new code.";
+    },
+
+    // Text from Discord is sent by the bridge's account too, so a code from it
+    // proves nothing. Removing its own link is safe.
+    handleOwnMessage(text, ownJids, messageId) {
+      if (readLinkCommand(text).name === "unlink") {
+        return this.handleWhatsAppMessage(text, ownJids, messageId);
+      }
+      return "This WhatsApp account runs the bridge, so it cannot use !link.";
     },
 
     // WhatsApp can deliver a message twice. Running an old !unlink again could

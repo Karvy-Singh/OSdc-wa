@@ -148,6 +148,32 @@ test("a code still works when it is pasted with its Discord formatting", async (
   }
 });
 
+test("a code still works when the whole Discord reply is pasted, or with small typos", async (t) => {
+  const { accountLinks, linkCommands, use } = commands(t);
+  const pasted = [
+    (reply) => reply,
+    (reply, code) => `\u200e!link ${code}\u200f`,
+    (reply, code) => `! link ${code}`,
+    (reply, code) => `/link ${code}`,
+  ];
+  for (const paste of pasted) {
+    const { content } = await use("link");
+    const text = paste(content, content.match(/!link (\w+)/)[1]);
+    assert.equal(isLinkCommand(text), true, text);
+    assert.match(linkCommands.handleWhatsAppMessage(text, [PHONE]), /Linked to Alice/, text);
+    assert.deepEqual(accountLinks.get(ALICE.id), [PHONE]);
+    accountLinks.unlinkDiscord(ALICE.id);
+  }
+});
+
+test("the bridge's own account can only unlink", async (t) => {
+  const { accountLinks, code, linkCommands } = commands(t);
+  assert.match(linkCommands.handleOwnMessage(`!link ${await code()}`, [PHONE], "own-1"), /cannot use !link/);
+  assert.equal(accountLinks.get(ALICE.id), undefined);
+  accountLinks.link(ALICE.id, [PHONE]);
+  assert.match(linkCommands.handleOwnMessage("!unlink", [PHONE], "own-2"), /no longer linked/);
+});
+
 test("old, replaced and unknown codes do not link anything", async (t) => {
   const { accountLinks, clock, code, linkCommands } = commands(t);
   const replaced = await code();
@@ -218,7 +244,8 @@ test("only a link command on its own counts as one", () => {
   for (const text of ["!link", "!link ABCD2345", "!LINK abcd2345", " !unlink "]) {
     assert.equal(isLinkCommand(text), true, text);
   }
-  for (const text of [undefined, "", "link", "!linked", "!link one two", "!unlink me", "see !link", "/link", "```", "`!link` is a command"]) {
+  for (const text of [undefined, "", "link", "!linked", "!link one two", "!unlink me", "see !link", "/link", "```", "`!link` is a command",
+    "we use\n!link\nhere", "first\n!link something\nlast"]) {
     assert.equal(isLinkCommand(text), false, String(text));
   }
 });
